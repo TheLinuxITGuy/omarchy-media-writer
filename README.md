@@ -3,9 +3,15 @@
 ![GitHub License](https://img.shields.io/github/license/TheLinuxITGuy/omarchy-media-writer?style=for-the-badge&labelColor=%230B0E13&color=%234285F4)
 ![GitHub last commit](https://img.shields.io/github/last-commit/TheLinuxITGuy/omarchy-media-writer?style=for-the-badge&labelColor=%230B0E13&color=%234285F4)
 
-A fast Rust desktop app that writes [Omarchy](https://omarchy.org/) to a USB drive. Pick your hardware, plug in a drive and press Write. The app downloads the image, checks it, writes it and verifies the drive for you.
+A fast Rust desktop app that writes [Omarchy](https://omarchy.org/) to a USB drive. Pick your hardware, plug in a drive and press Write. The app downloads the image, checks it, writes it and verifies the drive for you. It supports the Omarchy themes: the app uses the colors of your current theme and changes with it when you switch.
 
 ![Choose your hardware](screenshots/home.png)
+
+| Tokyo Night | Retro 82 | Lumon |
+|:---:|:---:|:---:|
+| ![Tokyo Night](screenshots/themes/tokyo-night.png) | ![Retro 82](screenshots/themes/retro-82.png) | ![Lumon](screenshots/themes/lumon.png) |
+| **Jade Horse** | **Hackerman** | **Catppuccin** |
+| ![Jade Horse](screenshots/themes/jade-horse.png) | ![Hackerman](screenshots/themes/hackerman.png) | ![Catppuccin](screenshots/themes/catppuccin.png) |
 
 > [!NOTE]
 > #### Supported Distros
