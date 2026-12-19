@@ -128,3 +128,5 @@ OMW_INCLUDE_LOOP=1 omarchy-media-writer
 >[!NOTE]
 > - This is an independent project, not affiliated with Omarchy or the Fedora Project. It works like [Fedora Media Writer](https://github.com/FedoraQt/MediaWriter), but for Omarchy.
 > - MIT licensed
+
+Coming from macOS or Windows? Use [Fedora Media Writer](https://github.com/FedoraQt/MediaWriter).
