@@ -2,6 +2,7 @@
 name = "omarchy-media-writer"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.92"
 description = "Write Omarchy to a USB drive"
 license = "MIT"
 repository = "https://github.com/TheLinuxITGuy/omarchy-media-writer"

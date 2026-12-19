@@ -1,56 +1,65 @@
-# Omarchy Media Writer
+# 💾 Omarchy Media Writer
 
-A small GTK app that writes [Omarchy](https://omarchy.org/) to a USB drive. Pick your hardware, plug in a drive, and press Write. The app downloads the image, checks it against the SHA-256 that omarchy.org publishes, writes it, and reads it back to verify the drive.
+![GitHub License](https://img.shields.io/github/license/TheLinuxITGuy/omarchy-media-writer?style=for-the-badge&labelColor=%230B0E13&color=%234285F4)
+![GitHub last commit](https://img.shields.io/github/last-commit/TheLinuxITGuy/omarchy-media-writer?style=for-the-badge&labelColor=%230B0E13&color=%234285F4)
 
-It works like [Fedora Media Writer](https://github.com/FedoraQt/MediaWriter), but offers the Omarchy editions and is written in Rust with GTK 4 and libadwaita.
+A fast Rust desktop app that writes [Omarchy](https://omarchy.org/) to a USB drive. Pick your hardware, plug in a drive and press Write. The app downloads the image, checks it, writes it and verifies the drive for you.
 
 ![Choose your hardware](screenshots/home.png)
 
-## Editions
-
-| Edition | Hardware | What the app does |
-| --- | --- | --- |
-| x86 PCs | Intel and AMD desktops and laptops | Downloads, checks and writes the ISO |
-| ARM PCs | DGX Spark, RTX Spark, Raspberry Pi 4 | Downloads, checks and writes the ISO |
-| Snapdragon PCs | Zenbook A14/A16, Yoga Slim 7x, Surface Laptop | Downloads, checks and writes the ISO |
-| Apple Silicon | M-series Macs | Downloads the macOS installer (`.dmg`), which runs on the Mac itself |
-
-The list comes from omarchy.org each time the app starts, so new releases show up without an update. If the site can't be reached, the app falls back to the release that was current when it was built.
+> [!NOTE]
+> #### Supported Distros
+> ![Static Badge](https://img.shields.io/badge/Omarchy-%230B0E13?style=for-the-badge&logo=arch%20linux&logoColor=%234285F4)
+> ![Static Badge](https://img.shields.io/badge/Arch-%230B0E13?style=for-the-badge&logo=arch%20linux&logoColor=%234285F4)
+> ![Static Badge](https://img.shields.io/badge/Debian-%230B0E13?style=for-the-badge&logo=debian&logoColor=%234285F4)
+> ![Static Badge](https://img.shields.io/badge/Ubuntu-%230B0E13?style=for-the-badge&logo=ubuntu&logoColor=%234285F4)
+> ![Static Badge](https://img.shields.io/badge/Fedora-%230B0E13?style=for-the-badge&logo=fedora&logoColor=%234285F4)
 
 ## Features
 
-- Downloads resume if interrupted, and an image already in `~/Downloads` is checked instead of downloaded again.
-- **Use an image file** writes any `.iso` or `.img` you already have. You can also pass one on the command line or open it from a file manager.
-- **Restore a drive** wipes a written drive and gives it one exFAT partition (FAT32 if exFAT tools are missing), so it works as plain storage again.
-- Lists only removable drives, and never offers the disk the running system is on.
-- Runs as your user. Opening a drive goes through UDisks2, so polkit asks for your password when needed.
-- Follows the colors of the current Omarchy theme.
+- **Every Omarchy edition.** x86 PCs, ARM PCs, Snapdragon PCs and Apple Silicon. The list comes from omarchy.org each time the app starts, so new releases show up without an update. If the site can't be reached, the app uses the release that was current when it was built.
+- **Checked and verified.** Each download is checked against the SHA-256 that omarchy.org publishes, and after writing the app reads the whole image back from the drive to make sure it matches.
+- **Downloads resume** if they're interrupted, and an image already in `~/Downloads` is checked instead of downloaded again.
+- **Apple Silicon.** Downloads the macOS installer (`.dmg`), which installs Omarchy right next to macOS.
+- **Use an image file.** Write any `.iso` or `.img` you already have. You can also open one from your file manager or pass it on the command line.
+- **Restore a drive.** Wipes a written drive and gives it one exFAT partition, so it works as plain storage on Linux, macOS and Windows again.
+- **Safe by default.** Only removable drives are listed, and the disk your system runs from is never offered. The app runs as you, and writing goes through UDisks2, so you're asked for your password only when a drive is opened.
+- **Matches your theme.** Follows the colors of the current Omarchy theme, and changes with it.
 
 ![Writing a drive](screenshots/writing.png)
 
 ## Install
 
-Open a terminal and paste with **Ctrl + Shift + V**. Your password stays hidden while you type it.
-
-### 1. Install what it needs
-
-**Arch / Omarchy**
+Open a terminal, paste this with **Ctrl + Shift + V** and press Enter:
 
 ```bash
-sudo pacman -S --needed git base-devel rust gtk4 libadwaita udisks2 exfatprogs
+curl -fsSL https://raw.githubusercontent.com/TheLinuxITGuy/omarchy-media-writer/main/install.sh | bash
+```
+
+It installs the build tools for your distro, downloads Omarchy Media Writer into `~/omarchy-media-writer`, builds it and installs it. Your password stays hidden while you type it. The first build takes a few minutes. After that, open **Omarchy Media Writer** from your app launcher.
+
+<details>
+<summary>Manual install</summary>
+
+### 1. Pick your distro
+
+**Arch** (also Omarchy)
+
+```bash
+sudo pacman -S --needed git base-devel rust curl gtk4 libadwaita udisks2 exfatprogs
+```
+
+**Debian** (13 or newer, also Ubuntu 24.04 or newer)
+
+```bash
+sudo apt update && sudo apt install -y git build-essential curl pkg-config libgtk-4-dev libadwaita-1-dev udisks2 exfatprogs &&
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y && . "$HOME/.cargo/env"
 ```
 
 **Fedora** (40 or newer)
 
 ```bash
-sudo dnf install -y git gcc rust cargo gtk4-devel libadwaita-devel udisks2 exfatprogs
-```
-
-**Ubuntu** (24.04 or newer)
-
-```bash
-sudo apt update && sudo apt install -y git build-essential curl libgtk-4-dev libadwaita-1-dev udisks2 exfatprogs &&
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y && . "$HOME/.cargo/env"
+sudo dnf install -y git gcc make curl pkgconf-pkg-config gtk4-devel libadwaita-devel udisks2 exfatprogs rust cargo
 ```
 
 ### 2. Quick Launch
@@ -58,20 +67,46 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y && . "$H
 Run this in the same terminal. It downloads, builds, installs and opens Omarchy Media Writer:
 
 ```bash
-cd ~ && git clone https://github.com/TheLinuxITGuy/omarchy-media-writer.git && cd omarchy-media-writer && ./install.sh && setsid -f ~/.local/bin/omarchy-media-writer
+cd ~ && git clone https://github.com/TheLinuxITGuy/omarchy-media-writer.git && cd omarchy-media-writer && make && sudo make install && setsid -f omarchy-media-writer
 ```
 
-The first build takes a few minutes. After that, open **Omarchy Media Writer** from your app launcher. It installs under `~/.local`, so no sudo is needed.
+</details>
+
+## Use it
+
+Pick your hardware, choose your USB drive and press **Write to Drive**. Enter your password when asked. When it says **Your Omarchy drive is ready**, plug the drive into the computer you want Omarchy on and boot from USB.
 
 ## Update or uninstall
 
+To update, run the install command again, or:
+
 ```bash
-cd ~/omarchy-media-writer && git pull && ./install.sh
+cd ~/omarchy-media-writer && git pull && make && sudo make install
 ```
 
 ```bash
-cd ~/omarchy-media-writer && ./install.sh --uninstall
+cd ~/omarchy-media-writer && sudo make uninstall
 ```
+
+Downloaded images stay in `~/Downloads` until you delete them.
+
+<details>
+<summary>Troubleshooting and other install options</summary>
+
+| Problem | Fix |
+|---|---|
+| `cargo: command not found` | Run `. "$HOME/.cargo/env"` or open a new terminal |
+| Build needs a newer Rust (1.92+) | Run the `curl … rustup` line from the Debian step, then `make` again |
+| Needs GTK 4.14 and libadwaita 1.5 | Your distro is too old. Use Debian 13, Ubuntu 24.04, Fedora 40 or newer |
+| `destination path 'omarchy-media-writer' already exists` | Use the update command above |
+| No password window when writing | Install a polkit agent, such as `hyprpolkitagent` or `polkit-gnome` |
+| My USB drive isn't listed | Only removable drives are shown. Unplug it and plug it back in, and the list updates by itself |
+
+- **Without sudo:** `make install-user` and `make uninstall-user` use `~/.local`
+- **Packagers:** `make install` honours `DESTDIR=` and `PREFIX=`
+- **Tests:** `make test`
+
+</details>
 
 ## Command line
 
@@ -82,7 +117,7 @@ omarchy-media-writer --list-editions print the editions found on omarchy.org
 omarchy-media-writer --list-drives   print the drives that can be written to
 ```
 
-To test without a USB drive, set `OMW_INCLUDE_LOOP=1` and the app also lists loop devices:
+To try it without a USB drive, set `OMW_INCLUDE_LOOP=1` and loop devices are listed too:
 
 ```bash
 truncate -s 8G ~/test.img
@@ -90,6 +125,6 @@ udisksctl loop-setup -f ~/test.img
 OMW_INCLUDE_LOOP=1 omarchy-media-writer
 ```
 
-## License
-
-MIT. This is an independent project, not affiliated with Omarchy or the Fedora Project.
+>[!NOTE]
+> - This is an independent project, not affiliated with Omarchy or the Fedora Project. It works like [Fedora Media Writer](https://github.com/FedoraQt/MediaWriter), but for Omarchy.
+> - MIT licensed
