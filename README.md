@@ -136,3 +136,13 @@ OMW_INCLUDE_LOOP=1 omarchy-media-writer
 > - MIT licensed
 
 Coming from macOS or Windows? Use [Fedora Media Writer](https://github.com/FedoraQt/MediaWriter).
+
+## Star History
+
+<a href="https://www.star-history.com/#TheLinuxITGuy/omarchy-media-writer&Date">
+ <picture>
+   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=TheLinuxITGuy/omarchy-media-writer&type=Date&theme=dark" />
+   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=TheLinuxITGuy/omarchy-media-writer&type=Date" />
+   <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=TheLinuxITGuy/omarchy-media-writer&type=Date" />
+ </picture>
+</a>
