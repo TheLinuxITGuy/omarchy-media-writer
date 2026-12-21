@@ -139,10 +139,10 @@ Coming from macOS or Windows? Use [Fedora Media Writer](https://github.com/Fedor
 
 ## Star History
 
-<a href="https://www.star-history.com/#TheLinuxITGuy/omarchy-media-writer&Date">
+<a href="https://www.star-history.com/?type=date&repos=TheLinuxITGuy%2Fomarchy-media-writer">
  <picture>
-   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=TheLinuxITGuy/omarchy-media-writer&type=Date&theme=dark" />
-   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=TheLinuxITGuy/omarchy-media-writer&type=Date" />
-   <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=TheLinuxITGuy/omarchy-media-writer&type=Date" />
+   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=TheLinuxITGuy/omarchy-media-writer&type=date&theme=dark&legend=top-left" />
+   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=TheLinuxITGuy/omarchy-media-writer&type=date&legend=top-left" />
+   <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=TheLinuxITGuy/omarchy-media-writer&type=date&legend=top-left" />
  </picture>
 </a>
