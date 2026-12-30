@@ -1,0 +1,30 @@
+namespace writer
+
+test "links on the site" {
+    let html = "<a href=\"https://iso.omarchy.org/omarchy-4.7.0-x86.iso\">x</a>
+        <a href=\"https://iso.omarchy.org/omarchy-4.7.0-x86.iso.sig\">sig</a>
+        <a href=\"https://iso.omarchy.org/omarchy-4.7.0-aarch64.iso\">a</a>
+        <a href=\"https://iso.omarchy.org/omarchy-4.7.0-snapdragon.iso\">s</a>
+        <a href=\"https://mac.omarchy.org/v1/installer/2.5.0/Omarchy-Mac-Installer-2.5.0.dmg\">m</a>"
+    let e = fallback()
+    assert read_site(html, mut e) == 4
+    assert e[0].url == "https://iso.omarchy.org/omarchy-4.7.0-x86.iso"
+    assert e[0].version == "4.7.0"
+    assert e[2].file_name() == "omarchy-4.7.0-snapdragon.iso"
+    assert e[3].version == "2.5.0"
+    assert e[0].checksum_url() == .Some("https://iso.omarchy.org/omarchy-4.7.0-x86.iso.sha256")
+    assert e[3].checksum_url() == .None
+}
+
+test "other links are left alone" {
+    let e = fallback()
+    for link in ["https://iso.omarchy.org/omarchy-../../x-x86.iso", "https://iso.omarchy.org/omarchy-x86.iso", "https://example.org/omarchy-5.0-x86.iso", "https://mac.omarchy.org/.dmg", "https://mac.omarchy.org/a/Omarchy-Mac-Installer-.dmg"] {
+        assert read_site("<a href=\"$link\">", mut e) == 0
+    }
+    assert e == fallback()
+}
+
+test "the size is in the headers after the last redirect" {
+    assert size_in("HTTP/2 302\r\nContent-Length: 5\r\n\r\nHTTP/2 200\r\ncontent-length: 6427947008\r\n\r\n") == .Some(6_427_947_008)
+    assert size_in("HTTP/2 302\r\nContent-Length: 5\r\n\r\nHTTP/2 200\r\n\r\n") == .None
+}

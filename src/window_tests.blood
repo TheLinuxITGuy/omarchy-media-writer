@@ -1,0 +1,186 @@
+namespace writer
+
+fn stick(name: str, size: u64) -> Drive { Drive { block: "/block/$name", device: "/dev/$name", label: "SanDisk Ultra", size } }
+
+fn sample() -> App {
+    let a = App.new("/home/a/Downloads")
+    a.asks = []
+    for e in mut a.editions { e.size = .Some(6_400_000_000) }
+    a.drives_changed([stick("sdb", 16_000_000_000)])
+    a
+}
+
+/// The window drawn for `a`.
+fn drawn(a: App, w: f32, h: f32) -> ui.Scene<Msg> {
+    let scene = ui.Scene.open<Msg>(4096, w, h)
+    scene.prefer(.Instant)
+    let shell = ui.Window.headless(.Dark)
+    let _ = scene.step_with(a, mut shell, ui.OutlineText {}, draw)
+    scene
+}
+
+fn started(a: App) -> Option<Job> {
+    for ask in a.asks { if ask is .Start { job } { return .Some(job.clone()) } }
+    .None
+}
+
+test "an edition is written after the question" {
+    let a = sample()
+    a.update(.Open(.X86))
+    assert a.page() == .Write
+    assert a.asks == [Ask.LookFor { file: "omarchy-4.6.3-x86.iso" }]
+    a.update(.ToggleDelete)
+    a.update(.AskWrite)
+    assert a.dialog == .Some(.Write)
+    assert started(a) is .None
+    a.update(.Confirm)
+    let .Some(.Write { source, drive, delete_after }) = started(a) else { assert false; return }
+    assert source == Source.Edition { edition: a.editions[0].clone() }
+    assert drive == stick("sdb", 16_000_000_000)
+    assert delete_after
+    assert a.running() && !a.can_go_back()
+    a.update(.Back)
+    assert a.page() == .Progress
+    a.heard(.Finished { outcome: .Written { drive: "x" } })
+    assert !a.running()
+    a.update(.Home)
+    assert a.page() == .Home && a.run is .None
+}
+
+test "a drive that is too small can't be written to" {
+    let a = sample()
+    a.drives_changed([stick("sdb", 4_000_000_000)])
+    a.update(.Open(.X86))
+    a.update(.AskWrite)
+    assert a.dialog is .None
+    // A file isn't deleted afterwards, whatever was chosen for downloads.
+    a.delete_after = true
+    a.open_file("/tmp/a.iso", .Some(4_000_000_000))
+    a.update(.AskWrite)
+    a.update(.Confirm)
+    let .Some(.Write { delete_after, .. }) = started(a) else { assert false; return }
+    assert !delete_after
+}
+
+test "the answer never counts for another drive" {
+    let a = sample()
+    a.drives_changed([stick("sdb", 16_000_000_000), stick("sdc", 8_000_000_000)])
+    a.open_file("/tmp/a.iso", .Some(5))
+    a.update(.Choose("/block/sdc"))
+    a.update(.AskWrite)
+    // Another drive coming or going doesn't matter.
+    a.drives_changed([stick("sdc", 8_000_000_000)])
+    assert a.dialog == .Some(.Write)
+    a.drives_changed([stick("sdb", 16_000_000_000)])
+    assert a.dialog is .None
+    a.update(.Confirm)
+    assert started(a) is .None
+    a.update(.ShowRestore)
+    a.update(.AskRestore)
+    a.drives_changed([])
+    a.update(.Confirm)
+    assert started(a) is .None
+}
+
+test "a drive that is plugged in is announced, but not the ones from the start" {
+    let a = App.new("/x")
+    a.drives_changed([stick("sdb", 5)])
+    assert a.toast is .None
+    a.drives_changed([stick("sdb", 5), stick("sdc", 6)])
+    let .Some(t) = a.toast else { assert false; return }
+    assert t.text == "SanDisk Ultra (6 B) plugged in"
+    assert a.chosen == "/block/sdb"
+}
+
+test "cancelling, failing and trying again" {
+    let a = sample()
+    a.open_file("/tmp/a.iso", .Some(5))
+    a.update(.AskWrite)
+    a.update(.Confirm)
+    a.heard(.Stage { stage: .Write })
+    a.update(.Cancel)
+    assert a.asks.any({ k => k is .Stop })
+    a.heard(.Finished { outcome: .Cancelled })
+    // The process ending after its last word is not an error.
+    a.finished(.Failed { why: "ended" })
+    assert a.page() == .Write && a.run is .None && a.toast is .Some(_)
+    a.update(.AskWrite)
+    a.update(.Confirm)
+    a.finished(.Failed { why: "ended" })
+    assert a.title() == "Error"
+    a.asks = []
+    a.update(.Again)
+    assert a.running() && started(a) is .Some(_)
+    a.finished(.Failed { why: "ended" })
+    a.update(.Back)
+    assert a.page() == .Write && a.run is .None
+}
+
+test "closing the window asks first while something runs" {
+    let a = sample()
+    a.update(.Close)
+    assert a.asks == [Ask.Quit]
+    a.asks = []
+    a.update(.Open(.Apple))
+    a.update(.DownloadMac)
+    a.asks = []
+    a.update(.Close)
+    assert a.dialog == .Some(.Quit) && a.asks.is_empty()
+    a.update(.Confirm)
+    assert a.asks == [Ask.Stop, Ask.Quit]
+}
+
+test "a new list updates the page that is open" {
+    let a = sample()
+    a.update(.Open(.Arm))
+    let list = fallback()
+    list[1].version = "4.7.0"
+    list[1].url = "https://iso.omarchy.org/omarchy-4.7.0-aarch64.iso"
+    a.heard(.Editions { list, live: true })
+    let .Some(.Edition { edition }) = a.source else { assert false; return }
+    assert edition.version == "4.7.0"
+    assert a.pages == [Page.Home, Page.Write]
+}
+
+test "progress in words" {
+    let r = Run { job: .Restore { drive: stick("sdb", 5) }, done: 268_435_456, total: 7_100_000_000, rate: 77_400_000 }
+    assert r.detail() == "268 MB of 7.1 GB  ·  77.4 MB/s  ·  1 min 28 s left"
+    r.total = 0
+    assert r.detail() == "268 MB"
+}
+
+test "lines are broken between words, and within words that are too long" {
+    assert broken_lines("one two three", 7.0) { s => s.str_width().to_f32() } == ["one two", "three"]
+    assert broken_lines("a\n\nb", 7.0) { s => s.str_width().to_f32() } == ["a", "", "b"]
+    assert broken_lines("to /über/das/ganze", 7.0) { s => s.str_width().to_f32() } == ["to", "/über/d", "as/ganz", "e"]
+    assert broken_lines("abc", 0.0) { s => s.str_width().to_f32() } == ["a", "b", "c"]
+}
+
+test "every page, question and result can be drawn, in a small window too" {
+    let a = sample()
+    a.drives_changed([stick("sdb", 16_000_000_000), stick("sdc", 4_000)])
+    let source = Source.Edition { edition: fallback()[0].clone() }
+    a.source = .Some(source.clone())
+    let write = Job.Write { source, drive: stick("sdb", 5), delete_after: false }
+    for (w, h) in [(WINDOW_W, WINDOW_H), (360.0f32, 480.0f32)] {
+        for p in [Page.Home, Page.Write, Page.Mac, Page.Restore] {
+            a.pages = [p]
+            a.dialog = .None
+            let _ = drawn(a, w, h)
+            for d in [Dialog.Write, Dialog.Restore, Dialog.Quit, Dialog.About] {
+                a.dialog = .Some(d)
+                let scene = drawn(a, w, h)
+                let assert .Some(panel) = scene.rect_of(ui.key("root").child("dialog").child("place").child("panel"))
+                assert panel.x >= 0.0 && panel.x + panel.w <= w && panel.y >= 0.0 && panel.y + panel.h <= h
+            }
+        }
+        a.dialog = .None
+        a.pages = [Page.Home, Page.Progress]
+        a.run = .Some(Run { job: write.clone(), stage: .Some(.Write), done: 5, total: 10, rate: 3, note: "Flushing" })
+        let _ = drawn(a, w, h)
+        for o in [Outcome.Written { drive: "x" }, Outcome.Downloaded { path: "/a/b" }, Outcome.Restored { drive: "x" }, Outcome.Failed { why: "no" }] {
+            a.run = .Some(Run { job: write.clone(), outcome: .Some(o.clone()) })
+            let _ = drawn(a, w, h)
+        }
+    }
+}

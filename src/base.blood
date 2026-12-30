@@ -1,0 +1,213 @@
+/// What everything else is built on: failures as one line of text, paths and files, running
+/// programs, and sizes and times in words.
+namespace writer
+
+pub const BIN: str = "omarchy-media-writer"
+/// Must be the version in `package.blood`; a test checks it.
+pub const VERSION: str = "0.2.0"
+pub const REPOSITORY: str = "https://github.com/TheLinuxITGuy/omarchy-media-writer"
+
+/// Access to this computer, as every part that touches it needs it.
+pub bundle Host = { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Unix, Wire }
+
+/// Why something didn't work, in words for the user.
+@derive(Eq)
+pub struct Failure { message: str }
+
+impl Show for Failure {
+    fn show(x: Self, mut s: str) { s.push(x.message) }
+}
+
+/// The user asked to stop.
+@derive(Copy, Eq, Show)
+pub struct Cancelled {}
+
+/// A `Failure` that says what couldn't be done and what the system answered.
+pub fn Failure.io(doing: str, e: std.sys.IoError) -> Failure {
+    Failure { message: "$doing: ${e.kind.message()}" }
+}
+
+/// Writes one line to standard output right away. Nobody may be reading any more, which is no
+/// reason to stop the work.
+pub fn say(line: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out("$line\n")
+}
+
+// ---------------------------------------------------------------------------
+// Text
+// ---------------------------------------------------------------------------
+
+/// `s` without `prefix`, or nothing if it starts differently.
+pub fn after(s: str, prefix: str) -> Option<str> {
+    if s.starts_with(prefix) { .Some(s[prefix.len..s.len].clone()) } else { .None }
+}
+
+/// The text before and after the first `sep`.
+pub fn cut(s: str, sep: str) -> Option<(str, str)> {
+    let at = try { s.find(sep)? } catch { NotFound {} => return .None }
+    .Some((s[0..at].clone(), s[at + sep.len..s.len].clone()))
+}
+
+/// The text before and after the last `sep`.
+pub fn cut_last(s: str, sep: str) -> Option<(str, str)> {
+    let at = try { s.rfind(sep)? } catch { NotFound {} => return .None }
+    .Some((s[0..at].clone(), s[at + sep.len..s.len].clone()))
+}
+
+pub fn parse_number(s: str) -> Option<u64> {
+    try { .Some(std.text.parse_u64(s)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+}
+
+/// The part of a path or an address after its last slash.
+pub fn last_part(path: str) -> str {
+    if cut_last(path, "/") is .Some((_, name)) { name.clone() } else { path.clone() }
+}
+
+/// `s` with spaces up to `width` columns: before it, or after it if `left`.
+pub fn padded(s: str, width: u64, left: bool) -> str {
+    let have = s.str_width()
+    let room = " ".repeat(if have < width { width - have } else { 0 })
+    if left { "$s$room" } else { "$room$s" }
+}
+
+/// A size as people write it, such as `6.4 GB`.
+pub fn human_size(bytes: u64) -> str {
+    if bytes < 1000 { return "$bytes B" }
+    let units: [str; 4] = ["KB", "MB", "GB", "TB"]
+    let v = bytes.to_f64() / 1000.0
+    let u: u64 = 0
+    while v >= 1000.0 && u < 3 {
+        v = v / 1000.0
+        u += 1
+    }
+    "${std.text.fmt_f64_fixed(v, if v >= 100.0 { 0 } else { 1 })} ${units[u]}"
+}
+
+/// How long something takes, such as `1 min 15 s`.
+pub fn human_duration(seconds: u64) -> str {
+    if seconds < 60 { "$seconds s" }
+    else if seconds < 3600 { "${seconds / 60} min ${seconds % 60} s" }
+    else { "${seconds / 3600} h ${seconds % 3600 / 60} min" }
+}
+
+// ---------------------------------------------------------------------------
+// Files
+// ---------------------------------------------------------------------------
+
+pub fn join(dir: str, name: str) -> str { std.path.join_in(.Posix, dir, name) }
+
+pub fn parent(path: str) -> Option<str> {
+    try { .Some(std.path.parent_in(.Posix, path)?) } catch { NotFound {} => .None }
+}
+
+/// What is at `path`, following symlinks.
+fn target(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?) } catch { std.sys.IoError { .. } => .None }
+}
+
+/// The size of a file, or nothing if there is no file at `path`.
+pub fn file_size(path: str) -> Option<u64> needs { std.sys.Fs } {
+    if target(path) is .Some(s) { if s.kind is .File { return .Some(s.len) } }
+    .None
+}
+
+pub fn is_file(path: str) -> bool needs { std.sys.Fs } { file_size(path) is .Some(_) }
+
+/// Whether anything is at `path`; a symlink to nothing doesn't count.
+pub fn exists(path: str) -> bool needs { std.sys.Fs } { target(path) is .Some(_) }
+
+/// The whole file, or nothing if it can't be read as text.
+pub fn read(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }
+}
+
+/// Removes a file if it is there.
+pub fn discard(path: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove(path)
+}
+
+/// `path` from the root, so that it stays valid for a program that starts elsewhere.
+pub fn absolute(path: str) -> str needs { std.sys.Fs } {
+    if path.starts_with("/") { return path.clone() }
+    let here = try { std.sys.Fs.resolve(".")? } catch { std.sys.IoError { .. } => return path.clone() }
+    join(here, path)
+}
+
+// ---------------------------------------------------------------------------
+// The user's folders
+// ---------------------------------------------------------------------------
+
+/// An XDG folder: `$name`, or `fallback` in the home folder.
+pub fn xdg_dir(name: str, fallback: str) -> str needs { std.sys.Env } {
+    std.sys.Env.var_non_empty(name) ?? join(std.sys.Env.var("HOME") ?? "/root", fallback)
+}
+
+/// Where downloads go: the folder that the desktop uses for them, or `~/Downloads`.
+pub fn download_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+    let .Some(home) = std.sys.Env.var_non_empty("HOME") else { return "/tmp" }
+    let dirs = read(join(xdg_dir("XDG_CONFIG_HOME", ".config"), "user-dirs.dirs")) ?? ""
+    downloads_in(dirs, home) ?? join(home, "Downloads")
+}
+
+/// The downloads folder that a `user-dirs.dirs` file names.
+pub fn downloads_in(dirs: str, home: str) -> Option<str> {
+    for line in dirs.lines() {
+        let .Some(value) = after(line.trim(), "XDG_DOWNLOAD_DIR=") else { continue }
+        let path = value.trim().trim_matches("\"")
+        if after(path, "$$HOME/") is .Some(rest) { return .Some(join(home, rest)) }
+        if path.starts_with("/") { return .Some(path.clone()) }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Running programs
+// ---------------------------------------------------------------------------
+
+/// Whether a program is installed. Tools for administrators are often not in a user's `PATH`.
+pub fn has_cmd(name: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let path = std.sys.Env.var("PATH") ?? ""
+    "$path:/usr/sbin:/sbin".split(":").any { dir => !dir.is_empty() && is_file(join(dir, name)) }
+}
+
+/// How a child's streams are connected when nothing goes in and `stdout` and `stderr` go there.
+pub fn streams(move stdout: std.sys.Stream, move stderr: std.sys.Stream) -> std.sys.SpawnOptions {
+    std.sys.SpawnOptions { stdin: .Null, stdout, stderr, own_group: false, reset_sigpipe: true }
+}
+
+/// Runs a program and returns what it wrote to stdout if it succeeded.
+pub fn capture(argv: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    try {
+        let child = std.sys.spawn_io(std.sys.argv_command(argv), streams(.Capture, .Null))?
+        let done = std.sys.IoChild.close(move child)?
+        if done.status == .Code(0) { .Some(done.stdout.clone()) } else { .None }
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+/// Starts a program that keeps running on its own, even after this one is closed.
+pub fn launch(argv: Vec<str>) -> bool needs { std.sys.Process } {
+    let how = std.sys.SpawnOptions { detached: true, own_group: true, ..streams(.Null, .Null) }
+    try {
+        let child = std.sys.spawn_io(std.sys.argv_command(argv), how)?
+        let_go(move child)
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Lets a child finish on its own.
+pub fn let_go(move child: std.sys.IoChild) needs { std.sys.Process } {
+    match std.sys.IoChild.detach(move child) {
+        .Ok(_) => ()
+        .Err(e) => {
+            let std.sys.IoDetachError { child, .. } = move e
+            std.sys.IoChild.abort(move child)
+        }
+    }
+}
+
+/// This program again, for a part of the work that takes time.
+pub fn own_argv(args: Vec<str>) -> Vec<str> needs { std.sys.Process } fails { std.sys.IoError } {
+    let argv: Vec<str> = [std.sys.Process.self_path()?]
+    argv.append_cloned(args)
+    argv
+}

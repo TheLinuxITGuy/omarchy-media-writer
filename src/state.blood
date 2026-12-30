@@ -1,0 +1,302 @@
+/// What the window shows and what its buttons do. Nothing here touches the system: work for the
+/// background is put in `App.asks`, and the main loop in `window.blood` picks it up.
+namespace writer
+
+@derive(Copy, Eq, Show)
+pub enum Page { Home, Write, Mac, Restore, Progress }
+
+@derive(Copy, Eq, Show)
+pub enum Dialog { Write, Restore, Quit, About }
+
+/// A job that is running, or its result until that is left.
+pub struct Run {
+    job: Job
+    stage: Option<Stage> = .None
+    done: u64 = 0
+    total: u64 = 0
+    rate: u64 = 0
+    note: str = ""
+    cancelling: bool = false
+    outcome: Option<Outcome> = .None
+}
+
+pub struct Toast {
+    text: str
+    seconds: i64
+    /// Tells one toast from the next.
+    number: u64
+}
+
+/// Work for the main loop.
+@derive(Eq, Show)
+pub enum Ask {
+    /// Read the live list of editions.
+    Editions
+    PickFile
+    /// Look whether this file is in the downloads folder.
+    LookFor { file: str }
+    Start { job: Job }
+    Stop
+    ShowFile { path: str }
+    OpenLink { url: str }
+    Quit
+}
+
+@derive(Eq, Show)
+pub enum Msg {
+    Open(Hardware)
+    PickFile
+    ShowRestore
+    ShowAbout
+    Back
+    Home
+    /// Chooses a drive by its UDisks path.
+    Choose(str)
+    ToggleDelete
+    AskWrite
+    AskRestore
+    /// Yes to the question in the dialog.
+    Confirm
+    CloseDialog
+    DownloadMac
+    Cancel
+    Again
+    ShowFile
+    OpenLink(str)
+    HideToast
+    /// The window has another size, so it has to be drawn again.
+    Resized { w: u32, h: u32 }
+    /// The window's close button.
+    Close
+    /// Time to look at the background work.
+    Tick
+}
+
+pub struct App {
+    pages: Vec<Page> = [Page.Home]
+    editions: Vec<Edition>
+    /// Whether the list came from the site, once that is known.
+    live: Option<bool> = .None
+    /// Nothing until UDisks has answered for the first time.
+    drives: Option<Vec<Drive>> = .None
+    /// The UDisks path of the chosen drive.
+    chosen: str = ""
+    source: Option<Source> = .None
+    /// The size of the image, if it is known.
+    size: Option<u64> = .None
+    downloads: str = ""
+    /// Whether the chosen edition is in the downloads folder already.
+    downloaded: bool = false
+    delete_after: bool = false
+    run: Option<Run> = .None
+    dialog: Option<Dialog> = .None
+    toast: Option<Toast> = .None
+    toasts: u64 = 0
+    theme: str = ""
+    prefers_dark: bool = false
+    palette: Palette = plain_palette(false)
+    ticks: u64 = 0
+    asks: Vec<Ask> = []
+}
+
+pub fn App.new(downloads: str) -> App { App { editions: fallback(), downloads: downloads.clone(), asks: [Ask.Editions] } }
+
+pub fn App.page(a: App) -> Page { a.pages[a.pages.len() - 1] }
+
+fn App.show(mut a: App, page: Page) { if a.page() != page { a.pages.push(page) } }
+
+fn App.back(mut a: App) { if a.pages.len() > 1 { a.pages.truncate(a.pages.len() - 1) } }
+
+pub fn App.say(mut a: App, text: str, seconds: i64) {
+    a.toasts += 1
+    a.toast = .Some(Toast { text: text.clone(), seconds, number: a.toasts })
+}
+
+/// Changes the run, if there is one.
+fn App.with_run(mut a: App, change: (mut Run) -> ()) {
+    let run = std.mem.replace(mut a.run, .None)
+    match move run {
+        .Some(r) => {
+            change(mut r)
+            a.run = .Some(r)
+        }
+        .None => ()
+    }
+}
+
+pub fn App.running(a: App) -> bool { if a.run is .Some(r) { r.outcome is .None } else { false } }
+
+/// Whether the page can be left with the back button.
+pub fn App.can_go_back(a: App) -> bool { a.pages.len() > 1 && !a.running() }
+
+pub fn App.edition(a: App, h: Hardware) -> Option<Edition> {
+    for e in a.editions { if e.hardware == h { return .Some(e.clone()) } }
+    .None
+}
+
+/// The drive to write to or to restore.
+pub fn App.drive(a: App) -> Option<Drive> {
+    if a.drives is .Some(drives) { for d in drives { if d.block == a.chosen { return .Some(d.clone()) } } }
+    .None
+}
+
+/// Whether the image fits on the chosen drive, as far as that is known.
+pub fn App.fits(a: App) -> bool {
+    let .Some(drive) = a.drive() else { return false }
+    if a.size is .Some(size) { size <= drive.size } else { true }
+}
+
+pub fn App.recolor(mut a: App) { a.palette = make_palette(a.theme, a.prefers_dark) }
+
+/// Takes in a new list of drives.
+pub fn App.drives_changed(mut a: App, list: Vec<Drive>) {
+    if a.drives is .Some(before) {
+        let known = before.clone()
+        if known == list { return }
+        if !a.running() {
+            for d in list { if !known.any({ o => o.block == d.block }) { a.say("${d.title()} plugged in", 4) } }
+        }
+    }
+    let kept = list.any({ d => d.block == a.chosen })
+    if !kept {
+        // The question was about a drive that is gone. Never let its answer count for another one.
+        if a.dialog is .Some(.Write | .Restore) { a.dialog = .None }
+        a.chosen = if list.is_empty() { "" } else { list[0].block.clone() }
+    }
+    a.drives = .Some(list.clone())
+}
+
+/// Shows an image file ready to write.
+pub fn App.open_file(mut a: App, path: str, size: Option<u64>) {
+    if a.running() { return }
+    a.source = .Some(.File { path: path.clone() })
+    a.size = size
+    a.show(.Write)
+}
+
+fn App.open_edition(mut a: App, h: Hardware) {
+    let .Some(e) = a.edition(h) else { return }
+    if h is .Apple { return a.show(.Mac) }
+    a.size = e.size
+    a.downloaded = false
+    a.asks.push(.LookFor { file: e.file_name() })
+    a.source = .Some(.Edition { edition: e })
+    a.show(.Write)
+}
+
+fn App.start(mut a: App, job: Job) {
+    a.run = .Some(Run { job: job.clone() })
+    a.toast = .None
+    a.show(.Progress)
+    a.asks.push(.Start { job: job.clone() })
+}
+
+/// Yes to the question in the dialog.
+fn App.confirm(mut a: App) {
+    let dialog = a.dialog
+    a.dialog = .None
+    match dialog {
+        .Some(.Write) => {
+            let (drive, source) = match (a.drive(), a.source.clone()) {
+                (.Some(d), .Some(s)) => (d.clone(), s.clone())
+                _ => return
+            }
+            if a.fits() { a.start(.Write { delete_after: a.delete_after && source is .Edition { .. }, source, drive }) }
+        }
+        .Some(.Restore) => { if a.drive() is .Some(drive) { a.start(.Restore { drive: drive.clone() }) } }
+        .Some(.Quit) => {
+            a.asks.push(.Stop)
+            a.asks.push(.Quit)
+        }
+        .Some(.About) | .None => ()
+    }
+}
+
+/// Takes in what a background process said.
+pub fn App.heard(mut a: App, event: Event) {
+    match event {
+        .Editions { list, live } => {
+            a.live = .Some(live)
+            a.editions = list.clone()
+            // The page that is open may show the version from before.
+            if a.source is .Some(.Edition { edition }) {
+                let hardware = edition.hardware
+                if !a.running() && a.page() is .Write { a.open_edition(hardware) }
+            }
+        }
+        .Picked { .. } => ()
+        .Trouble { text } => a.say(text, 6)
+        .Finished { outcome } => a.finished(outcome)
+        .Stage { stage } => {
+            if a.run is .Some(r) { a.run = .Some(Run { job: r.job.clone(), stage: .Some(stage), cancelling: r.cancelling }) }
+        }
+        .Progress { done, total, rate } => {
+            a.with_run { mut r =>
+                r.done = done
+                r.total = total
+                r.rate = rate
+            }
+        }
+        .Note { text } => a.with_run({ mut r => r.note = text.clone() })
+    }
+}
+
+pub fn App.finished(mut a: App, outcome: Outcome) {
+    if !a.running() { return }
+    if a.dialog is .Some(.Quit) { a.dialog = .None }
+    if outcome is .Cancelled {
+        let writing = if a.run is .Some(r) { r.job is .Write { .. } } else { false }
+        a.say(if writing { "Cancelled. If writing had started, the drive is incomplete; write or restore it again." } else { "Cancelled. Start again to resume the download." }, 6)
+        a.run = .None
+        a.back()
+        return
+    }
+    a.with_run { mut r => r.outcome = .Some(outcome.clone()) }
+}
+
+pub fn App.update(mut a: App, msg: Msg) {
+    match msg {
+        .Open(h) => a.open_edition(h)
+        .PickFile => a.asks.push(.PickFile)
+        .ShowRestore => a.show(.Restore)
+        .ShowAbout => a.dialog = .Some(.About)
+        .Back => {
+            if a.dialog is .Some(_) { a.dialog = .None }
+            else if a.can_go_back() {
+                if a.page() is .Progress { a.run = .None }
+                a.back()
+            }
+        }
+        .Home => {
+            if !a.running() {
+                a.run = .None
+                a.pages = [Page.Home]
+            }
+        }
+        .Choose(block) => a.chosen = block.clone()
+        .ToggleDelete => a.delete_after = !a.delete_after
+        .AskWrite => { if a.fits() { a.dialog = .Some(.Write) } }
+        .AskRestore => { if a.drive() is .Some(_) { a.dialog = .Some(.Restore) } }
+        .Confirm => a.confirm()
+        .CloseDialog => a.dialog = .None
+        .DownloadMac => { if a.edition(.Apple) is .Some(edition) { a.start(.Download { edition: edition.clone() }) } }
+        .Cancel => {
+            a.with_run { mut r => r.cancelling = true }
+            a.asks.push(.Stop)
+        }
+        .Again => {
+            if a.run is .Some(r) {
+                let job = r.job.clone()
+                if r.outcome is .Some(_) { a.start(job) }
+            }
+        }
+        .ShowFile => {
+            if a.run is .Some(r) { if r.outcome is .Some(.Downloaded { path }) { a.asks.push(.ShowFile { path: path.clone() }) } }
+        }
+        .OpenLink(url) => a.asks.push(.OpenLink { url: url.clone() })
+        .HideToast => a.toast = .None
+        .Resized { .. } => ()
+        .Close => { if a.running() { a.dialog = .Some(.Quit) } else { a.asks.push(.Quit) } }
+        .Tick => a.ticks += 1
+    }
+}

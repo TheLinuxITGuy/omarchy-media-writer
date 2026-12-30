@@ -1,0 +1,161 @@
+/// The Omarchy editions offered for download.
+///
+/// The live list is read from https://omarchy.org/, so new releases show up without an update of
+/// this program. If the site can't be reached, the built-in list is used, which is the release that
+/// was current when this program was made.
+namespace writer
+
+pub const SITE: str = "https://omarchy.org/"
+pub const INSTALL_PAGE: str = "https://omarchy.org/#install"
+const ISO_START: str = "https://iso.omarchy.org/omarchy-"
+const MAC_START: str = "https://mac.omarchy.org/"
+const MAC_FILE: str = "Omarchy-Mac-Installer-"
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Hardware { X86, Arm, Snapdragon, Apple }
+
+pub const ALL_HARDWARE: [Hardware; 4] = [.X86, .Arm, .Snapdragon, .Apple]
+
+/// As it is in the names of the files.
+pub fn Hardware.id(h: Hardware) -> str {
+    match h { .X86 => "x86", .Arm => "aarch64", .Snapdragon => "snapdragon", .Apple => "apple" }
+}
+
+pub fn Hardware.name(h: Hardware) -> str {
+    match h { .X86 => "x86 PCs", .Arm => "ARM PCs", .Snapdragon => "Snapdragon PCs", .Apple => "Apple Silicon" }
+}
+
+pub fn Hardware.arch(h: Hardware) -> str {
+    match h { .X86 => "x86_64", .Arm => "aarch64", .Snapdragon => "aarch64 (Snapdragon X)", .Apple => "arm64 (M1, M2, M3)" }
+}
+
+pub fn Hardware.summary(h: Hardware) -> str {
+    match h {
+        .X86 => "Intel and AMD desktops and laptops"
+        .Arm => "DGX Spark, RTX Spark and Raspberry Pi 4"
+        .Snapdragon => "Zenbook A14/A16, Yoga Slim 7x, Surface Laptop"
+        .Apple => "Installs from macOS, right next to it"
+    }
+}
+
+pub fn Hardware.details(h: Hardware) -> str {
+    match h {
+        .X86 => "Full-disk or dual-boot install on any 64-bit Intel or AMD PC."
+        .Arm => "NVIDIA DGX Spark, RTX Spark (ASUS and Dell) and Raspberry Pi 4."
+        .Snapdragon => "ASUS Zenbook A14 and A16, Lenovo Yoga Slim 7x, Surface Laptop and more. Check your model at arewearmyet.com."
+        .Apple => "M1, M2, M3 and Neo Macs. The native installer runs on macOS and puts Omarchy next to it. No USB drive is needed."
+    }
+}
+
+/// One download. For Apple Silicon it is an installer for macOS; the others are images that are
+/// written to a USB drive.
+@derive(Eq, Show, std.Json)
+pub struct Edition {
+    hardware: Hardware
+    version: str
+    url: str
+    /// In bytes, if the server told us.
+    size: Option<u64>
+}
+
+pub fn Edition.file_name(e: Edition) -> str { last_part(e.url) }
+
+/// Where the SHA-256 of a download is published; there is none for the Mac installer.
+pub fn Edition.checksum_url(e: Edition) -> Option<str> {
+    if e.hardware is .Apple { .None } else { .Some("${e.url}.sha256") }
+}
+
+fn built_in(h: Hardware) -> Edition {
+    if h is .Apple {
+        Edition { hardware: h, version: "2.4.2", url: "${MAC_START}v1/installer/2.4.2/${MAC_FILE}2.4.2.dmg", size: .None }
+    } else {
+        Edition { hardware: h, version: "4.6.3", url: "${ISO_START}4.6.3-${h.id()}.iso", size: .None }
+    }
+}
+
+/// The built-in list.
+pub fn fallback() -> Vec<Edition> {
+    [built_in(h) for h in ALL_HARDWARE]
+}
+
+fn valid_version(s: str) -> bool {
+    if s.is_empty() || !std.text.is_ascii_digit(s.byte(0)) { return false }
+    let bytes: [u8] = s
+    bytes.all { b => std.text.is_ascii_alnum(b) || b == '.' || b == '-' }
+}
+
+/// The hardware and version that a link on the site is for, if it is one of the downloads.
+fn read_link(link: str) -> Option<(Hardware, str)> {
+    if after(link, ISO_START) is .Some(name) {
+        for h in ALL_HARDWARE {
+            if h is .Apple { continue }
+            let end = "-${h.id()}.iso"
+            if !name.ends_with(end) { continue }
+            let version = name[0..name.len - end.len].clone()
+            if valid_version(version) { return .Some((h, version)) }
+        }
+    }
+    if link.starts_with(MAC_START) && link.ends_with(".dmg") {
+        let version = after(last_part(link), MAC_FILE) ?? ""
+        version = version[0..std.num.max(version.len, 4) - 4].clone()
+        if valid_version(version) { return .Some((.Apple, version)) }
+    }
+    .None
+}
+
+/// Takes the current downloads out of the omarchy.org page. Returns how many there were.
+pub fn read_site(html: str, mut editions: Vec<Edition>) -> u64 {
+    let found: u64 = 0
+    // Whatever is between two quotes may be a link.
+    for part in html.split("\"") {
+        if read_link(part) is .Some((hardware, version)) {
+            for e in mut editions {
+                if e.hardware == hardware {
+                    e.version = version.clone()
+                    e.url = part.clone()
+                    found += 1
+                }
+            }
+        }
+    }
+    found
+}
+
+/// How `curl` is called for everything that this program downloads.
+pub fn curl(args: Vec<str>) -> Vec<str> {
+    let argv: Vec<str> = ["curl", "-sSL", "--proto", "=https", "--connect-timeout", "15", "-A", "$BIN/$VERSION"]
+    argv.append_cloned(args)
+    argv
+}
+
+/// The size in the last set of headers; the ones before it belong to redirects.
+pub fn size_in(headers: str) -> Option<u64> {
+    let size: Option<u64> = .None
+    for line in headers.lines() {
+        if line.starts_with("HTTP/") { size = .None }
+        if cut(line, ":") is .Some((name, value)) {
+            if std.text.ascii_lower_str(name) == "content-length" { size = parse_number(value.trim()) }
+        }
+    }
+    size
+}
+
+/// Reads the live list and the size of each download. Returns whether the site answered.
+pub fn fetch_editions() -> (Vec<Edition>, bool) needs { std.sys.Process } {
+    let editions = fallback()
+    let html = capture(curl(["-f", "--max-time", "30", SITE])) ?? ""
+    let live = read_site(html, mut editions) > 0
+    // All at once, because each of them takes as long as the server likes.
+    let asked: Vec<std.sys.IoChild> = Vec.new_linear()
+    for e in editions {
+        let argv = curl(["-f", "-I", "--max-time", "30", e.url.clone()])
+        try { asked.push_linear(std.sys.spawn_io(std.sys.argv_command(argv), streams(.Capture, .Null))?) } catch { std.sys.IoError { .. } => break }
+    }
+    let i: u64 = 0
+    std.Vec.drain_with(move asked) { move child =>
+        let done = try std.sys.IoChild.close(move child)
+        if done is .Ok(out) { if out.status == .Code(0) { editions[i].size = size_in(out.stdout) } }
+        i += 1
+    }
+    (editions, live)
+}

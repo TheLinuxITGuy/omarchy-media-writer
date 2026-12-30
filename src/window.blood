@@ -1,0 +1,223 @@
+/// The window and what goes on behind it. The window's own thread never waits for the system: it
+/// wakes up when a bus has news, and looks at the background processes while there are any.
+namespace writer
+
+const TICK_MS: i64 = 60
+/// How often the Omarchy theme is checked for changes. Switching themes replaces a symlink, which
+/// can't be watched.
+const THEME_SECONDS: i64 = 2
+
+@derive(Copy, Eq)
+enum Task { Work, Editions, Pick, Show }
+
+/// A background process and what it wrote so far.
+linear struct Helper {
+    task: Task
+    child: std.sys.IoChild
+    buf: std.bytes.Bytes
+}
+
+fn Helper.start(task: Task, args: Vec<str>, input: str) -> Helper needs { std.sys.Process } fails { std.sys.IoError } {
+    let how = std.sys.SpawnOptions { stdin: .Pipe, ..streams(.Capture, .Inherit) }
+    let child = std.sys.spawn_io(std.sys.argv_command(own_argv(args)?), how)?
+    if !input.is_empty() { let _ = try child.write_all("$input\n") }
+    Helper { task, child: move child, buf: std.bytes.Bytes.new() }
+}
+
+/// Takes in what the process wrote without waiting for more. Returns whether it is still there.
+fn Helper.poll(mut h: Helper, mut events: Vec<Event>) -> bool {
+    loop {
+        // An empty answer means the process closed its output; running out of time means that it
+        // has nothing to say yet.
+        let more = try { h.child.read_stdout_within(mut h.buf, 0)? } catch {
+            std.sys.IoError { kind, .. } => { return kind is .TimedOut }
+        }
+        if more == 0 { return false }
+        while h.buf.view_of().find_index({ b => b == '\n' }) is .Some(end) {
+            let event = try { std.json.decode_bytes<Event>(h.buf.view_range(0, end))? } catch {
+                std.json.Bad { .. } => .Trouble { text: std.text.from_utf8_lossy(h.buf.view_range(0, end)) }
+            }
+            h.buf.consume(end + 1)
+            events.push(event)
+        }
+    }
+}
+
+/// Lets go of a process. The work sees that its input is closed and stops at a safe point.
+fn Helper.close(move h: Helper) needs { std.sys.Process } {
+    let Helper { child, .. } = move h
+    std.sys.IoChild.close_stdin(mut child)
+    let_go(move child)
+}
+
+/// Cleans up after a process that has closed its output, which is the last thing each of them does.
+fn Helper.finish(move h: Helper) needs { std.sys.Process } {
+    let Helper { child, .. } = move h
+    std.sys.IoChild.close_stdin(mut child)
+    let _ = try std.sys.IoChild.wait(move child)
+}
+
+/// Starts a background process. A newer one replaces an older one for the same task.
+fn begin(mut helpers: Vec<Helper>, mut a: App, task: Task, args: Vec<str>, input: str) needs { std.sys.Process } {
+    if helpers.find_index({ h => h.task == task }) is .Some(i) { if helpers.try_remove(i) is .Some(old) { old.close() } }
+    try { helpers.push_linear(Helper.start(task, args, input)?) } catch {
+        std.sys.IoError { kind, .. } => {
+            let why = "Could not start the background work: ${kind.message()}"
+            if task is .Work { a.finished(.Failed { why }) } else { a.say(why, 6) }
+        }
+    }
+}
+
+/// Everything known before the window opens.
+fn first_state(file: Option<str>) -> App needs { Host } {
+    let a = App.new(download_dir())
+    a.theme = omarchy_theme()
+    a.recolor()
+    if file is .Some(path) { a.open_file(absolute(path), file_size(path)) }
+    a
+}
+
+/// Opens the window and stays until it is closed.
+pub fn window_main(file: Option<str>) -> u8 needs { Host, ui.WindowHost } {
+    let a = first_state(file)
+    let helpers: Vec<Helper> = Vec.new_linear()
+    // Each of these holds one watch, or none if its bus isn't there.
+    let drives: Vec<DriveWatch> = Vec.new_linear()
+    let looks: Vec<LookWatch> = Vec.new_linear()
+    try { drives.push_linear(DriveWatch.start()?) } catch {
+        Failure { message } => {
+            std.sys.Stdio.eprintln(message)
+            a.drives_changed([])
+        }
+    }
+    try { looks.push_linear(LookWatch.start()?) } catch {
+        // Without a desktop portal the look stays light.
+        Failure { message } => std.sys.Stdio.eprintln("The desktop's look can't be read: $message")
+    }
+    let quitting = false
+    let status = 0u8
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    while !quitting && r.next(
+        mut a,
+        { s, mut shell =>
+            // Wayland takes the window's application id from this title, and that has to match the
+            // name of the .desktop file.
+            shell.window_with(ui.app.MAIN, APP_NAME, ui.app.WindowSpec {
+                kind: .Standard { initial_size: ui.Size { w: WINDOW_W, h: WINDOW_H }, min: .Some(ui.Size { w: 360.0, h: 480.0 }) }
+                theme: if s.palette.dark { .Dark } else { .Light }
+                capacity: 2048
+            })
+            shell.on_close(.Close)
+            // The pages are as wide as the window allows.
+            shell.on_change({ info => Msg.Resized { w: info.w.to_u32(), h: info.h.to_u32() } })
+            if !helpers.is_empty() { shell.every("tick", std.time.millis(TICK_MS), .Tick) }
+            // Only a desktop that has a theme file can change it.
+            if !s.theme.is_empty() { shell.every("theme", std.time.seconds(THEME_SECONDS), .Tick) }
+            if s.toast is .Some(t) { shell.every("toast-${t.number}", std.time.seconds(t.seconds), .HideToast) }
+            for w in drives {
+                shell.fd(w.bus.raw_fd(), .Tick)
+                if w.due is .Some(at) { shell.at("drives", at, .Tick) }
+            }
+            for w in looks { shell.fd(w.bus.raw_fd(), .Tick) }
+        },
+        { _id, s, mut v => draw(s, mut v) },
+        { mut s, move msg, mut _cmds => s.update(msg) },
+    ) {
+        if r.has_open_error(ui.app.MAIN) {
+            std.sys.Stdio.eprintln("The window could not be opened. $APP_NAME needs Wayland or X11 and a Vulkan driver.")
+            status = 1
+            break
+        }
+        let changed = watch_drives(mut drives, mut a)
+        changed = watch_look(mut looks, mut a) || changed
+        if !a.theme.is_empty() {
+            let theme = omarchy_theme()
+            if theme != a.theme {
+                a.theme = theme
+                a.recolor()
+                changed = true
+            }
+        }
+        changed = hear_helpers(mut helpers, mut a) || changed
+        let asks = std.mem.take(mut a.asks)
+        for ask in asks {
+            changed = true
+            match ask {
+                .Editions => begin(mut helpers, mut a, .Editions, [EDITIONS_FLAG], "")
+                .PickFile => begin(mut helpers, mut a, .Pick, [PICK_FLAG], "")
+                .LookFor { file } => a.downloaded = is_file(join(a.downloads, file))
+                .Start { job } => begin(mut helpers, mut a, .Work, [JOB_FLAG], std.json.encode(job))
+                .Stop => {
+                    for h in mut helpers { if h.task is .Work { h.child.close_stdin() } }
+                }
+                .ShowFile { path } => begin(mut helpers, mut a, .Show, [SHOW_FLAG, path.clone()], "")
+                .OpenLink { url } => { if !launch(["xdg-open", url.clone()]) { a.say("Open $url in your browser", 6) } }
+                .Quit => quitting = true
+            }
+        }
+        if changed || a.running() { r.invalidate(ui.app.MAIN) }
+    }
+    std.Vec.drain_with(move helpers) { move h => h.close() }
+    std.Vec.drain_with(move drives) { move w => w.close() }
+    std.Vec.drain_with(move looks) { move w => w.close() }
+    status
+}
+
+/// Takes in the news from UDisks. Returns whether there was any.
+fn watch_drives(mut watches: Vec<DriveWatch>, mut a: App) -> bool needs { Host } {
+    if watches.is_empty() { return false }
+    let list = try { watches[0].turn()? } catch {
+        e => {
+            // Nothing more will come from there.
+            std.sys.Stdio.eprintln("watching for drives: ${e.message()}")
+            if watches.try_remove(0) is .Some(w) { w.close() }
+            .Some([])
+        }
+    }
+    if list is .Some(drives) {
+        a.drives_changed(drives)
+        return true
+    }
+    false
+}
+
+/// Takes in whether the desktop prefers a dark look. Returns whether that was said.
+fn watch_look(mut watches: Vec<LookWatch>, mut a: App) -> bool needs { Host } {
+    if watches.is_empty() { return false }
+    let dark = try { watches[0].turn()? } catch {
+        e => {
+            std.sys.Stdio.eprintln("The desktop's look isn't followed any more: ${e.message()}")
+            if watches.try_remove(0) is .Some(w) { w.close() }
+            .None
+        }
+    }
+    let .Some(dark) = dark else { return false }
+    a.prefers_dark = dark
+    a.recolor()
+    true
+}
+
+/// Takes in what the background processes said, and lets go of those that ended.
+fn hear_helpers(mut helpers: Vec<Helper>, mut a: App) -> bool needs { Host } {
+    let heard = false
+    let i: u64 = 0
+    while i < helpers.len() {
+        let events: Vec<Event> = []
+        let there = helpers[i].poll(mut events)
+        for event in events {
+            heard = true
+            if event is .Picked { path } { a.open_file(path, file_size(path)) } else { a.heard(event) }
+        }
+        if there {
+            i += 1
+        } else if helpers.try_remove(i) is .Some(h) {
+            heard = true
+            let task = h.task
+            h.finish()
+            // Its last word is the outcome, so this only counts if there was none.
+            if task is .Work { a.finished(.Failed { why: "The background work ended early." }) }
+        }
+    }
+    heard
+}

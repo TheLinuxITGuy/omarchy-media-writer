@@ -1,0 +1,412 @@
+/// Draws the window: a bar with the title of the page, the page below it, and over them a question
+/// or a short message.
+namespace writer
+
+pub const APP_NAME: str = "Omarchy Media Writer"
+pub const WINDOW_W: f32 = 620.0
+pub const WINDOW_H: f32 = 740.0
+const BAR_H: f32 = 46.0
+
+/// How wide the contents are in a window that is `w` wide: all of it when there is little, and
+/// approaching `most` when there is much.
+fn clamped(w: f32, most: f32) -> f32 {
+    let least = 400.0f32
+    if w <= least { return w }
+    let t = std.f32.min((w - least) / (3.0 * (most - least)), 1.0)
+    least + (most - least) * (1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t))
+}
+
+/// The width that a page's contents get, with `margin` on both sides together.
+fn room_w(v: ui.View<Msg>, most: f32, margin: f32) -> f32 { clamped(v.vp().w, most) - margin }
+
+pub fn App.title(a: App) -> str {
+    match a.page() {
+        .Home => APP_NAME
+        .Write => if a.source is .Some(.Edition { edition }) { "Omarchy for ${edition.hardware.name()}" } else { "Write an Image File" }
+        .Mac => "Apple Silicon"
+        .Restore => "Restore"
+        .Progress => {
+            let .Some(r) = a.run else { return "" }
+            if r.outcome is .Some(o) { return if o is .Failed { .. } { "Error" } else { "Done" } }
+            match r.job { .Write { .. } => "Writing", .Download { .. } => "Downloading", .Restore { .. } => "Restoring" }
+        }
+    }
+}
+
+pub fn draw(a: App, mut v: ui.View<Msg>) {
+    let l = Look.new(mut v, a.palette)
+    let root = v.style(ui.Style { bg: .Some(l.p.bg) })
+    v.stack("root", ui.Box { h: .Fill, style: root }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .Back)
+        v.col("page", ui.Box.fill()) { mut v =>
+            bar(mut v, l, a)
+            match a.page() {
+                .Home => page(mut v, "home", 600.0, 24.0, false, { mut v => home(mut v, l, a) })
+                .Write => page(mut v, "write", 600.0, 24.0, false, { mut v => write_page(mut v, l, a) })
+                .Mac => page(mut v, "mac", 600.0, 24.0, true, { mut v => mac_page(mut v, l, a) })
+                .Restore => page(mut v, "restore", 600.0, 24.0, true, { mut v => restore_page(mut v, l, a) })
+                .Progress => {
+                    let .Some(r) = a.run else { return }
+                    if r.outcome is .Some(o) {
+                        page(mut v, "result", 600.0, 24.0, true, { mut v => result_page(mut v, l, o) })
+                    } else {
+                        page(mut v, "running", 480.0, 48.0, true, { mut v => running_page(mut v, l, a, r) })
+                    }
+                }
+            }
+        }
+        if a.toast is .Some(t) { toast(mut v, l, t.text) }
+        if a.dialog is .Some(d) { dialog(mut v, l, a, d) }
+    }
+}
+
+fn bar(mut v: ui.View<Msg>, l: Look, a: App) {
+    v.stack("bar", ui.Box { h: px(BAR_H) }) { mut v =>
+        v.row("title-row", ui.Box { h: .Fill, align: .Center }) { mut v =>
+            centered(mut v, "title", a.title(), l.page_title)
+            v.describe_heading()
+        }
+        v.row("buttons", ui.Box { h: .Fill, align: .Center, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+            if a.can_go_back() { icon_button(mut v, l, "back", .Back, "Back", .Back) }
+            v.space()
+            if a.page() is .Home { icon_button(mut v, l, "about", .Info, "About", .ShowAbout) }
+        }
+    }
+}
+
+/// The part below the bar, which scrolls when the window is too low. `most` is how wide the
+/// contents may get with `margin` on both sides together.
+fn page(mut v: ui.View<Msg>, key: str, most: f32, margin: f32, centered: bool, contents: (mut ui.View<Msg>) -> ()) {
+    let vp = v.vp()
+    let room = vp.h - BAR_H
+    v.scroll(key, ui.Box { h: px(room) }) { mut v =>
+        v.row("across", ui.Box { min_h: room, justify: .Center, align: if centered { .Center } else { .Start } }) { mut v =>
+            v.col("contents", ui.Box { w: px(room_w(v, most, margin)), align: .Center, pad: ui.Insets.xy(0.0, 12.0) }) { mut v => contents(mut v) }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pages
+// ---------------------------------------------------------------------------
+
+fn home(mut v: ui.View<Msg>, l: Look, a: App) {
+    v.col("hero", ui.Box { align: .Center, gap: 6.0, pad: ui.Insets { left: 0.0, top: 24.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        icon(mut v, "icon", .Usb, 72.0, l.p.accent)
+        paragraph(mut v, "title", "Make an Omarchy USB drive", l.hero, room_w(v, 600.0, 24.0))
+        v.describe_heading()
+        paragraph(mut v, "about", "Pick your hardware, plug in a USB drive and write. The image is downloaded, checked and verified for you.", l.centered, room_w(v, 600.0, 24.0))
+    }
+    group_title(mut v, l, "hardware-title", "Choose your hardware", "")
+    card(mut v, l, "hardware") { mut v =>
+        for e in a.editions {
+            let h = e.hardware
+            if !(h is .X86) { divider(mut v, l, "over-${h.id()}") }
+            let end = if e.size is .Some(size) { "${e.version} · ${human_size(size)}" } else { e.version.clone() }
+            link_row(mut v, l, h.id(), h.icon(), h.name(), h.summary(), end, .Open(h))
+        }
+    }
+    group_title(mut v, l, "other-title", "Other options", "")
+    card(mut v, l, "other") { mut v =>
+        link_row(mut v, l, "file", .Folder, "Use an image file", "Write an .iso or .img you already have", "", .PickFile)
+        divider(mut v, l, "between")
+        link_row(mut v, l, "restore", .Erase, "Restore a drive", "Turn a written drive back into plain storage", "", .ShowRestore)
+    }
+    v.spacer("gap", px(1.0), px(18.0))
+    paragraph(mut v, "source", match a.live {
+        .None => "Checking omarchy.org for the latest release…"
+        .Some(true) => "Release list from omarchy.org"
+        .Some(false) => "Couldn't reach omarchy.org; showing the release this app shipped with"
+    }, l.small_centered, room_w(v, 600.0, 24.0))
+}
+
+fn Hardware.icon(h: Hardware) -> Icon {
+    match h { .X86 => .Computer, .Arm => .Disks, .Snapdragon => .Phone, .Apple => .Download }
+}
+
+fn size_text(size: Option<u64>) -> str { if size is .Some(n) { human_size(n) } else { "Unknown" } }
+
+fn write_page(mut v: ui.View<Msg>, l: Look, a: App) {
+    let facts: Vec<(str, str)> = []
+    let title = "Image"
+    let about = ""
+    match a.source {
+        .Some(.Edition { edition }) => {
+            title = "Omarchy ${edition.version}"
+            about = edition.hardware.details()
+            facts.push(("Version", edition.version.clone()))
+            facts.push(("Architecture", edition.hardware.arch()))
+            facts.push(("Size", size_text(edition.size)))
+            facts.push(if a.downloaded { ("Already downloaded", join(a.downloads, edition.file_name())) } else { ("Downloads from", edition.url.clone()) })
+        }
+        .Some(.File { path }) => {
+            facts.push(("File", last_part(path)))
+            facts.push(("Size", size_text(a.size)))
+            facts.push(("Location", parent(path) ?? "/"))
+        }
+        .None => ()
+    }
+    let edition = a.source is .Some(.Edition { .. })
+    group_title(mut v, l, "image-title", title, about)
+    card(mut v, l, "image") { mut v =>
+        let first = true
+        for (name, value) in facts {
+            if !first { divider(mut v, l, "over-$name") }
+            first = false
+            fact_row(mut v, l, name, name, value)
+        }
+    }
+    group_title(mut v, l, "target-title", "Target", "Everything on the drive will be erased.")
+    card(mut v, l, "target") { mut v =>
+        drive_rows(mut v, l, a)
+        if edition {
+            divider(mut v, l, "over-delete")
+            switch_row(mut v, l, "delete", "Delete the download afterwards", "It is kept in ${a.downloads} otherwise", a.delete_after, .ToggleDelete)
+        }
+    }
+    v.spacer("gap", px(1.0), px(28.0))
+    pill(mut v, l, "write", "Write to Drive", .Suggested, a.fits(), .AskWrite)
+    if a.drive() is .Some(_) && !a.fits() {
+        v.spacer("gap2", px(1.0), px(10.0))
+        centered(mut v, "why", "The image doesn't fit on this drive", l.small_centered)
+    }
+    v.spacer("end", px(1.0), px(16.0))
+}
+
+/// The drives to choose from.
+fn drive_rows(mut v: ui.View<Msg>, l: Look, a: App) {
+    let drives: Vec<Drive> = a.drives.clone() ?? []
+    if drives.is_empty() {
+        v.row("no-drive", ui.Box { min_h: 56.0, align: .Center, gap: 14.0, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
+            icon(mut v, "icon", .Usb, 18.0, l.p.text)
+            two_lines(mut v, l, "No USB drive found", "Plug one in; it shows up here on its own.")
+        }
+    }
+    let first = true
+    for d in drives {
+        if !first { divider(mut v, l, "over-${d.block}") }
+        first = false
+        drive_row(mut v, l, d, d.block == a.chosen)
+    }
+}
+
+/// A large icon, a title and some lines about it.
+fn status(mut v: ui.View<Msg>, l: Look, i: Icon, ink: ui.Color, title: str, about: str) {
+    let w = room_w(v, 600.0, 24.0)
+    icon(mut v, "icon", i, 96.0, ink)
+    v.spacer("gap", px(1.0), px(28.0))
+    paragraph(mut v, "title", title, l.hero, w)
+    v.describe_heading()
+    v.spacer("gap2", px(1.0), px(12.0))
+    paragraph(mut v, "about", about, l.centered, w)
+    v.spacer("gap3", px(1.0), px(30.0))
+}
+
+fn mac_page(mut v: ui.View<Msg>, l: Look, a: App) {
+    status(mut v, l, .Download, l.p.dim(), "Omarchy on Apple Silicon", "Apple Silicon Macs don't boot from a USB drive. Instead, the native installer runs on macOS and puts Omarchy right next to it.\n\nWorks on M1, M2, M3 and Neo Macs. Download it here, copy it to your Mac and open it.")
+    v.col("narrow", ui.Box { max_w: 420.0, align: .Center, gap: 12.0 }) { mut v =>
+        card(mut v, l, "facts") { mut v =>
+            if a.edition(.Apple) is .Some(e) {
+                fact_row(mut v, l, "version", "Installer version", e.version)
+                divider(mut v, l, "between")
+                fact_row(mut v, l, "size", "Size", size_text(e.size))
+            }
+        }
+        v.spacer("gap", px(1.0), px(4.0))
+        pill(mut v, l, "download", "Download Installer", .Suggested, true, .DownloadMac)
+        link(mut v, l, "more", "Read more on omarchy.org", INSTALL_PAGE)
+    }
+}
+
+fn restore_page(mut v: ui.View<Msg>, l: Look, a: App) {
+    status(mut v, l, .Erase, l.p.dim(), "Restore a Drive", "A drive with an Omarchy image on it looks small and odd to other computers. Restoring wipes it and gives it one exFAT partition that Linux, macOS and Windows can all use.")
+    v.col("narrow", ui.Box { max_w: 420.0, align: .Center, gap: 24.0 }) { mut v =>
+        card(mut v, l, "drives") { mut v => drive_rows(mut v, l, a) }
+        pill(mut v, l, "restore", "Restore Drive", .Danger, a.drive() is .Some(_), .AskRestore)
+    }
+}
+
+/// Text that opens a page in the browser.
+fn link(mut v: ui.View<Msg>, l: Look, key: str, label: str, url: str) {
+    let words = v.style(ui.Style { color: .Some(l.p.accent), font: font(BODY_PT, ui.FACE_REGULAR), text_align: .Some(.Center) })
+    v.row(key, ui.Box { w: .Hug, h: px(34.0), align: .Center, justify: .Center, pad: ui.Insets.xy(14.0, 0.0), style: l.row }) { mut v => v.text("label", label, words) }
+    v.on_click(.OpenLink(url.clone()))
+    v.describe_label(label)
+}
+
+/// The steps that a job is made of, each with its stages.
+pub fn Job.steps(j: Job) -> Vec<(str, Vec<Stage>)> {
+    let writing: Vec<(str, Vec<Stage>)> = [("Write to the drive", [Stage.Prepare, Stage.Write]), ("Verify the drive", [Stage.Verify])]
+    match j {
+        .Restore { .. } => [("Restore the drive", [Stage.Restore])]
+        .Download { .. } => [("Download", [Stage.Download])]
+        .Write { source, .. } => {
+            if source is .File { .. } { return writing }
+            let all: Vec<(str, Vec<Stage>)> = [("Download", [Stage.Download]), ("Check the download", [Stage.CheckDownload])]
+            all.append_move(writing)
+            all
+        }
+    }
+}
+
+/// The line below the bar: how much is done, how fast it goes and how long it still takes.
+pub fn Run.detail(r: Run) -> str {
+    if r.total == 0 { return if r.done == 0 { "" } else { human_size(r.done) } }
+    let s = "${human_size(r.done)} of ${human_size(r.total)}"
+    if r.rate > 1 {
+        s.push("  ·  ${human_size(r.rate)}/s")
+        if r.done < r.total { s.push("  ·  ${human_duration((r.total - r.done) / r.rate)} left") }
+    }
+    s
+}
+
+fn running_page(mut v: ui.View<Msg>, l: Look, a: App, r: Run) {
+    let p = l.p
+    let w = room_w(v, 480.0, 48.0)
+    let waiting = r.stage is .None || r.stage is .Some(.Prepare | .Restore)
+    let known = r.total > 0
+    centered(mut v, "stage", if r.stage is .Some(s) { s.title() } else { "Starting…" }, l.stage)
+    v.spacer("gap", px(1.0), px(10.0))
+    centered(mut v, "percent", if waiting { "…" } else if known { "${r.done * 100 / r.total}%" } else { "0%" }, l.percent)
+    v.spacer("gap2", px(1.0), px(10.0))
+    let part: Option<f32> = if known { .Some(r.done.to_f32() / r.total.to_f32()) } else if waiting || r.done > 0 { .None } else { .Some(0.0) }
+    progress_bar(mut v, l, "progress", w, part, a.ticks)
+    v.spacer("gap3", px(1.0), px(12.0))
+    // These lines keep their room, so that nothing jumps when they come and go.
+    v.col("detail-room", ui.Box { min_h: 20.0 }) { mut v => if !r.detail().is_empty() { centered(mut v, "detail", r.detail(), v.style(ui.Style { color: .Some(p.dim()), font: ui.Font { tabular_digits: true, ..font(BODY_PT, ui.FACE_REGULAR) }, text_align: .Some(.Center) })) } }
+    v.spacer("gap4", px(1.0), px(8.0))
+    v.col("note-room", ui.Box { min_h: 18.0 }) { mut v => if !r.note.is_empty() { paragraph(mut v, "note", r.note, l.small_centered, w) } }
+    v.spacer("gap5", px(1.0), px(26.0))
+    let steps = r.job.steps()
+    let active = steps.find_index({ s => if r.stage is .Some(now) { s.1.any({ x => x == now }) } else { false } })
+    v.col("steps", ui.Box { w: px(200.0), gap: 10.0 }) { mut v =>
+        let i: u64 = 0
+        for (label, _) in steps {
+            let (sign, ink, style) = if active is .Some(at) {
+                if i < at { (Icon.Check, p.good, l.text) } else if i == at { (Icon.Next, p.text, l.strong) } else { (Icon.Ring, p.tint(0.45), l.dim) }
+            } else { (Icon.Ring, p.tint(0.45), l.dim) }
+            v.row(label, ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+                icon(mut v, "sign", sign, 16.0, ink)
+                v.text("label", label, style)
+            }
+            i += 1
+        }
+    }
+    v.spacer("gap6", px(1.0), px(26.0))
+    if !(r.job is .Restore { .. }) { pill(mut v, l, "cancel", if r.cancelling { "Cancelling…" } else { "Cancel" }, .Flat, !r.cancelling, .Cancel) }
+}
+
+fn result_page(mut v: ui.View<Msg>, l: Look, o: Outcome) {
+    let p = l.p
+    let (sign, ink, title, about) = match o {
+        .Written { drive } => (Icon.Check, p.good, "Your Omarchy drive is ready", "$drive was written and verified. Remove it, plug it into the computer you want Omarchy on and boot from USB.")
+        .Downloaded { path } => (Icon.Download, p.good, "Installer downloaded", "Saved to $path.\nCopy it to your Mac, open it and follow the steps.")
+        .Restored { drive } => (Icon.Check, p.good, "Drive restored", "$drive is empty again, with one partition named OMARCHY.")
+        .Failed { why } => (Icon.Warning, p.bad, "That didn't work", why.clone())
+        .Cancelled => (Icon.Warning, p.bad, "Cancelled", "")
+    }
+    status(mut v, l, sign, ink, title, about)
+    v.row("buttons", ui.Box { w: .Hug, gap: 12.0 }) { mut v =>
+        match o {
+            .Written { .. } => {
+                pill(mut v, l, "another", "Write Another", .Flat, true, .Home)
+                pill(mut v, l, "quit", "Quit", .Suggested, true, .Close)
+            }
+            .Downloaded { .. } => {
+                pill(mut v, l, "show", "Show in Folder", .Flat, true, .ShowFile)
+                pill(mut v, l, "done", "Done", .Suggested, true, .Home)
+            }
+            .Restored { .. } => pill(mut v, l, "done", "Done", .Suggested, true, .Home)
+            .Failed { .. } | .Cancelled => {
+                pill(mut v, l, "back", "Back", .Flat, true, .Back)
+                pill(mut v, l, "again", "Try Again", .Suggested, true, .Again)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Over the page
+// ---------------------------------------------------------------------------
+
+fn toast(mut v: ui.View<Msg>, l: Look, text: str) {
+    let p = l.p
+    let ink = if p.dark { p.text } else { rgb(0xffffff) }
+    let panel = v.style(ui.Style { overlay: true, bg: .Some(if p.dark { mix(p.panel, p.text, 0.08) } else { rgb(0x3a3a3e) }), radius: 20.0, shadow_blur: 12.0, shadow_dy: 3.0, shadow_alpha: 0.3 })
+    let words = v.style(ui.Style { color: .Some(ink), font: font(BODY_PT, ui.FACE_REGULAR), text_align: .Some(.Center) })
+    let over = v.style(ui.Style { overlay: true, blocks_input: false })
+    let most = v.vp().w - 48.0
+    let w = std.f32.min(std.f32.ceil(v.measure_text(text, font(BODY_PT, ui.FACE_REGULAR))) + 44.0, most)
+    v.col("toast", ui.Box { h: .Fill, align: .Center, justify: .End, pad: ui.Insets.all(24.0), style: over }) { mut v =>
+        v.col("panel", ui.Box { w: px(w), pad: ui.Insets.xy(20.0, 10.0), style: panel }) { mut v =>
+            paragraph(mut v, "text", text, words, w - 40.0)
+            v.describe_live_polite()
+        }
+        v.on_click(.HideToast)
+    }
+}
+
+fn dialog(mut v: ui.View<Msg>, l: Look, a: App, d: Dialog) {
+    let p = l.p
+    let cover = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(rgb(0x000000).with_alpha(if p.dark { 0.5 } else { 0.3 })) })
+    let outside = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+    let panel = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(p.panel), radius: 16.0, border_w: 1.0, border: .Some(p.tint(0.1)), shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: 0.35 })
+    let about_drive = if a.drive() is .Some(drive) { "Everything on ${drive.title()} (${drive.device}) will be erased" } else { "" }
+    v.stack("dialog", ui.Box { h: .Fill, style: cover }) { mut v =>
+        v.rect("outside", ui.Box { h: .Fill, style: outside })
+        v.on_click(.CloseDialog)
+        v.decorative()
+        v.row("place", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.col("panel", ui.Box { w: px(dialog_w(v)), align: .Center, gap: 10.0, pad: ui.Insets.all(24.0), style: panel }) { mut v =>
+                v.describe_dialog()
+                match d {
+                    .Write => question(mut v, l, "Erase this drive?", "$about_drive and replaced with the image. This can't be undone.", "Cancel", "Erase and Write")
+                    .Restore => question(mut v, l, "Restore this drive?", "$about_drive. This can't be undone.", "Cancel", "Erase and Restore")
+                    .Quit => question(mut v, l, "Stop and quit?", a.quit_warning(), "Keep Going", if a.run is .Some(r) { if r.job is .Restore { .. } { "Quit" } else { "Stop and Quit" } } else { "Quit" })
+                    .About => about(mut v, l)
+                }
+            }
+        }
+    }
+}
+
+/// What quitting in the middle of the work means.
+fn App.quit_warning(a: App) -> str {
+    let .Some(r) = a.run else { return "" }
+    if r.job is .Restore { .. } { return "A drive is being restored. That goes on without this window." }
+    if r.job is .Download { .. } || r.stage is .Some(.Download | .CheckDownload) { return "A download is running. It goes on where it stopped when you start it again." }
+    "A drive is being written. Quitting now leaves it unusable until it is written again or restored."
+}
+
+fn dialog_w(v: ui.View<Msg>) -> f32 { std.f32.min(v.vp().w - 48.0, 380.0) }
+
+fn question(mut v: ui.View<Msg>, l: Look, title: str, text: str, no: str, yes: str) {
+    centered(mut v, "title", title, l.stage)
+    v.describe_heading()
+    paragraph(mut v, "text", text, l.centered, dialog_w(v) - 48.0)
+    v.spacer("gap", px(1.0), px(8.0))
+    v.row("answers", ui.Box { gap: 12.0 }) { mut v =>
+        answer(mut v, l, "no", no, false, .CloseDialog)
+        answer(mut v, l, "yes", yes, true, .Confirm)
+    }
+}
+
+fn answer(mut v: ui.View<Msg>, l: Look, key: str, label: str, erases: bool, msg: Msg) {
+    wide(mut v, l, key, label, if erases { .Danger } else { .Quiet }, true, .Fill, 40.0, 9.0, msg)
+}
+
+fn about(mut v: ui.View<Msg>, l: Look) {
+    app_icon(mut v, "icon", 0.86)
+    v.spacer("gap", px(1.0), px(6.0))
+    centered(mut v, "name", APP_NAME, l.stage)
+    v.describe_heading()
+    centered(mut v, "version", VERSION, l.small_centered)
+    paragraph(mut v, "text", "Write Omarchy to a USB drive.\n\nAn unofficial community tool, written in Blood. Inspired by Fedora Media Writer.", l.centered, dialog_w(v) - 48.0)
+    v.col("links", ui.Box { align: .Center }) { mut v =>
+        link(mut v, l, "website", "Website", REPOSITORY)
+        link(mut v, l, "omarchy", "Omarchy", SITE)
+    }
+    centered(mut v, "license", "MIT License", l.small_centered)
+    v.spacer("gap2", px(1.0), px(4.0))
+    pill(mut v, l, "close", "Close", .Suggested, true, .CloseDialog)
+}

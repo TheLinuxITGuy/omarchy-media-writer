@@ -1,0 +1,15 @@
+/// Omarchy Media Writer: download an Omarchy edition, write it to a USB drive and check what was
+/// written.
+Package {
+    name: "omarchy-media-writer"
+    version: "0.2.0"
+    toolchain: "0.0.26"
+    src: "src"
+    entry: "writer.main"
+    // Receiving an open file over a socket is the one system call that `std` doesn't have.
+    ffi: Ffi { symbols: ["recvmsg", "calloc", "free"] }
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+    ]
+}

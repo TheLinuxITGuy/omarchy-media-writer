@@ -1,0 +1,445 @@
+/// The work itself: download, check, write and read back. It runs in a process of its own, so that
+/// the window never waits for it. What to do comes in as one line of JSON on standard input, and
+/// what happens goes out as lines of JSON. Closing the input means "stop", which also happens when
+/// the window is gone.
+namespace writer
+
+pub const JOB_FLAG: str = "--job"
+
+const CHUNK: u64 = 4 * 1024 * 1024
+/// Flush to the drive this often, so that the progress shows what is really on it.
+const SYNC_EVERY: u64 = 64 * 1024 * 1024
+const PROGRESS_EVERY_NS: u64 = 150_000_000
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Stage { Download, CheckDownload, Prepare, Write, Verify, Restore }
+
+pub fn Stage.title(s: Stage) -> str {
+    match s {
+        .Download => "Downloading"
+        .CheckDownload => "Checking the download"
+        .Prepare => "Preparing the drive"
+        .Write => "Writing"
+        .Verify => "Verifying the drive"
+        .Restore => "Restoring the drive"
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub enum Source {
+    Edition { edition: Edition }
+    File { path: str }
+}
+
+@derive(Eq, Show, std.Json)
+pub enum Job {
+    /// `delete_after` only applies to a download.
+    Write { source: Source, drive: Drive, delete_after: bool }
+    /// The installer for Macs, which isn't written to a drive.
+    Download { edition: Edition }
+    Restore { drive: Drive }
+}
+
+@derive(Eq, Show, std.Json)
+pub enum Outcome {
+    Written { drive: str }
+    Downloaded { path: str }
+    Restored { drive: str }
+    Cancelled
+    Failed { why: str }
+}
+
+/// What the background processes tell the window.
+@derive(Eq, Show, std.Json)
+pub enum Event {
+    Stage { stage: Stage }
+    /// In bytes; `total` is 0 if it isn't known. `rate` is per second.
+    Progress { done: u64, total: u64, rate: u64 }
+    Note { text: str }
+    Finished { outcome: Outcome }
+    Editions { list: Vec<Edition>, live: bool }
+    /// The user chose this image file.
+    Picked { path: str }
+    /// Something else went wrong that the user should know.
+    Trouble { text: str }
+}
+
+pub fn Event.send(e: Event) needs { std.sys.Stdio } { say(std.json.encode(e)) }
+
+/// Tells the window how it goes, and notices when the user wants to stop.
+struct Report {
+    started: u64 = 0
+    last: u64 = 0
+}
+
+fn Report.stage(mut r: Report, stage: Stage) needs { Host } {
+    r.started = std.sys.Clock.now()
+    r.last = 0
+    Event.send(.Stage { stage })
+}
+
+fn note(text: str) needs { std.sys.Stdio } { Event.send(.Note { text: text.clone() }) }
+
+/// Standard input, which only has something to say when it is time to stop.
+const STOP: Option<i32> = Option.Some(0i32)
+
+fn check_stop() needs { Wire } fails { Cancelled } {
+    if Wire.readable([0i32], 0) != 0 { fail Cancelled {} }
+}
+
+/// `base` is the part of `done` that was already there when the stage began.
+fn Report.progress(mut r: Report, done: u64, total: u64, base: u64) needs { Host } fails { Cancelled } {
+    check_stop()?
+    let now = std.sys.Clock.now()
+    if now - r.last < PROGRESS_EVERY_NS && done != total { return }
+    r.last = now
+    let seconds = std.f64.max((now - r.started).to_f64() / 1e9, 0.001)
+    Event.send(.Progress { done, total, rate: ((done - base).to_f64() / seconds).to_u64() })
+}
+
+/// Entry point of the background process.
+pub fn job_main() -> u8 needs { Host } {
+    let input = std.bytes.Bytes.new()
+    while input.view_of().find_index({ b => b == '\n' }) is .None {
+        let more = try { std.sys.Stdio.read_in(mut input)? } catch { std.sys.IoError { .. } => 0 }
+        if more == 0 { break }
+    }
+    let job = try { std.json.decode_bytes<Job>(input.view_of())? } catch {
+        std.json.Bad { .. } => {
+            Event.send(.Finished { outcome: .Failed { why: "The work didn't arrive." } })
+            return 1
+        }
+    }
+    let awake = keep_awake()
+    let outcome = try { run_job(job)? } catch {
+        Cancelled { .. } => .Cancelled
+        Failure { message } => .Failed { why: message.clone() }
+    }
+    if move awake is .Some(bus) { bus.close() }
+    Event.send(.Finished { outcome })
+    0
+}
+
+/// Keeps the computer from going to sleep or shutting down for as long as the connection is open.
+/// Not every system can do that, which is no reason to stop.
+fn keep_awake() -> Option<Bus> needs { Host } {
+    let bus = try { system_bus()? } catch { Failure { .. } => return .None }
+    // The lock is an open file, which stays with the connection.
+    let _ = try bus.call(Method {
+        destination: "org.freedesktop.login1"
+        path: "/org/freedesktop/login1"
+        interface: "org.freedesktop.login1.Manager"
+        member: "Inhibit"
+        sig: "ssss"
+        body: [Value.Text("sleep:shutdown:idle"), Value.Text("Omarchy Media Writer"), Value.Text("Writing a USB drive"), Value.Text("block")]
+        timeout_ms: .Some(3_000)
+    }, .None)
+    .Some(move bus)
+}
+
+fn run_job(job: Job) -> Outcome needs { Host } fails { Failure, Cancelled } {
+    let report = Report {}
+    match job {
+        .Restore { drive } => {
+            report.stage(.Restore)
+            let bus = system_bus()?
+            defer bus.close()
+            check_same(mut bus, drive)?
+            restore(mut bus, drive.block, "OMARCHY")?
+            .Restored { drive: drive.title() }
+        }
+        .Download { edition } => .Downloaded { path: fetch_edition(edition, mut report)? }
+        .Write { source, drive, delete_after } => {
+            let image = match source {
+                .File { path } => path.clone()
+                .Edition { edition } => fetch_edition(edition, mut report)?
+            }
+            write_image(image, drive, mut report)?
+            if delete_after && source is .Edition { .. } { discard(image) }
+            .Written { drive: drive.title() }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Downloading
+// ---------------------------------------------------------------------------
+
+/// Downloads an edition, going on where an earlier download stopped, and checks it against the
+/// SHA-256 that is published for it. Returns the path of the finished file.
+fn fetch_edition(e: Edition, mut report: Report) -> str needs { Host } fails { Failure, Cancelled } {
+    let dir = download_dir()
+    try { std.sys.Fs.make_dir_all(dir)? } catch { e => fail Failure.io("creating $dir", e) }
+    let dest = join(dir, e.file_name())
+    let part = "$dest.part"
+    let expected: Option<str> = if e.checksum_url() is .Some(url) { .Some(fetch_checksum(url)?) } else { .None }
+
+    if file_size(dest) is .Some(size) {
+        if expected is .Some(sum) {
+            report.stage(.CheckDownload)
+            note("Found ${e.file_name()} in $dir")
+            if hash_file(dest, mut report)? == sum { return dest }
+            note("The file on disk doesn't match; downloading it again.")
+        } else if e.size is .None || e.size == .Some(size) { return dest }
+        try { std.sys.Fs.remove(dest)? } catch { e => fail Failure.io("removing $dest", e) }
+    }
+
+    report.stage(.Download)
+    download(e.url, part, mut report)?
+    if expected is .Some(sum) {
+        report.stage(.CheckDownload)
+        if hash_file(part, mut report)? != sum {
+            discard(part)
+            fail Failure { message: "The download is damaged: its SHA-256 doesn't match the one omarchy.org publishes. Try again." }
+        }
+    }
+    try { std.sys.Fs.rename(part, dest)? } catch { e => fail Failure.io("renaming $part", e) }
+    dest
+}
+
+fn fetch_checksum(url: str) -> str needs { Host } fails { Failure } {
+    let done = try {
+        std.sys.IoChild.close(std.sys.spawn_io(std.sys.argv_command(curl(["-f", "--max-time", "60", url.clone()])), streams(.Capture, .Capture))?)?
+    } catch { e => fail Failure.io("running curl", e) }
+    if done.status != .Code(0) { fail Failure { message: "fetching the checksum from $url: ${curl_said(done.stderr)}" } }
+    if parse_checksum(done.stdout) is .Some(sum) { return sum }
+    fail Failure { message: "$url doesn't hold a SHA-256 checksum" }
+}
+
+/// The checksum at the start of a `.sha256` file.
+pub fn parse_checksum(text: str) -> Option<str> {
+    for word in text.split_whitespace() {
+        let bytes: [u8] = word
+        return if word.len == 64 && bytes.all({ b => std.text.is_ascii_hexdigit(b) }) { .Some(std.text.ascii_lower_str(word)) } else { .None }
+    }
+    .None
+}
+
+/// Why curl gave up, on one line and without its own name and number in front.
+pub fn curl_said(stderr: str) -> str {
+    // Certificate problems come with a page of advice.
+    let (line, _) = cut(stderr.trim(), "\n") ?? (stderr.trim(), "")
+    if line.is_empty() { return "curl gave up" }
+    if line.starts_with("curl: (") { if cut(line, ") ") is .Some((_, why)) { return why.clone() } }
+    line
+}
+
+/// The status and the headers of an answer.
+@derive(Copy, Eq, Show)
+pub struct Answer {
+    status: u64
+    length: Option<u64>
+    /// The size of the whole file, from `Content-Range`.
+    whole: Option<u64>
+}
+
+/// Reads one block of headers.
+pub fn read_answer(headers: str) -> Answer {
+    let a = Answer { status: 0, length: size_in(headers), whole: .None }
+    for line in headers.lines() {
+        if line.starts_with("HTTP/") { if cut(line, " ") is .Some((_, rest)) { a.status = parse_number(rest[0..std.num.min(rest.len, 3)]) ?? 0 } }
+        if cut(line, ":") is .Some((name, value)) {
+            if std.text.ascii_lower_str(name) == "content-range" { if cut(value, "/") is .Some((_, all)) { a.whole = parse_number(all.trim()) } }
+        }
+    }
+    a
+}
+
+/// Downloads `url` to `part`, going on at its end if there is something already.
+fn download(url: str, part: str, mut report: Report) needs { Host } fails { Failure, Cancelled } {
+    let have = file_size(part) ?? 0
+    if have > 0 {
+        if download_from(url, part, have, mut report)? { return }
+        // The server doesn't have that part, so what is there is no start of this file.
+        discard(part)
+    }
+    if !download_from(url, part, 0, mut report)? { fail Failure { message: "downloading $url: the server didn't send the file" } }
+}
+
+/// Downloads `url` from byte `have` on. Returns false if the server has nothing there.
+fn download_from(url: str, part: str, have: u64, mut report: Report) -> bool needs { Host } fails { Failure, Cancelled } {
+    // The headers come before the file on the same stream. A download that stands still for a
+    // minute counts as interrupted.
+    let args: Vec<str> = ["-D", "-", "--suppress-connect-headers", "--speed-limit", "1", "--speed-time", "60"]
+    if have > 0 { args.append_move(["-r", "$have-"].to_vec()) }
+    args.push(url.clone())
+    let child = try { std.sys.spawn_io(std.sys.argv_command(curl(args)), streams(.Capture, .Capture))? } catch {
+        std.sys.IoError { kind, .. } => fail Failure { message: "running curl: ${kind.message()}. Is it installed?" }
+    }
+    let got = try { receive_file(mut child, url, part, have, mut report)? } catch {
+        Failure { message } => {
+            std.sys.IoChild.abort(move child)
+            fail Failure { message: message.clone() }
+        }
+        Cancelled { .. } => {
+            std.sys.IoChild.abort(move child)
+            fail Cancelled {}
+        }
+    }
+    if got is .Nothing | .Complete {
+        std.sys.IoChild.abort(move child)
+        return got is .Complete
+    }
+    let done = try { std.sys.IoChild.close(move child)? } catch { e => fail Failure.io("running curl", e) }
+    if got is .NoAnswer { fail Failure { message: "downloading $url: ${curl_said(done.stderr)}" } }
+    if done.status != .Code(0) { fail Failure { message: "the download was interrupted; start again to resume: ${curl_said(done.stderr)}" } }
+    true
+}
+
+@derive(Copy, Eq)
+enum Received { Everything, Complete, Nothing, NoAnswer }
+
+/// Waits a little for more from curl. Returns false at the end of its output.
+fn more_from(mut child: std.sys.IoChild, mut buf: std.bytes.Bytes) -> bool needs { Wire } fails { Cancelled } {
+    loop {
+        let n = try { child.read_stdout_within(mut buf, 200_000_000)? } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => {
+                check_stop()?
+                continue
+            }
+            std.sys.IoError { .. } => 0
+        }
+        return n > 0
+    }
+}
+
+fn receive_file(mut child: std.sys.IoChild, url: str, part: str, start: u64, mut report: Report) -> Received needs { Host } fails { Failure, Cancelled } {
+    let have = start
+    let buf = std.bytes.Bytes.new()
+    let answer = loop {
+        let end = std.bytes.find(buf.view_of(), 0, buf.len(), "\r\n\r\n")
+        if end == buf.len() {
+            if !more_from(mut child, mut buf)? { return .NoAnswer }
+            continue
+        }
+        let a = read_answer(std.text.from_utf8_lossy(buf.view_range(0, end)))
+        buf.consume(end + 4)
+        // More headers follow a redirect.
+        if a.status >= 200 && (a.status < 300 || a.status >= 400) { break a }
+    }
+    if answer.status == 416 { return if answer.whole == .Some(have) { .Complete } else { .Nothing } }
+    if answer.status >= 400 { fail Failure { message: "downloading $url: the server answered with error ${answer.status}" } }
+    let how = if answer.status == 206 && have > 0 {
+        note("Resuming at ${human_size(have)}")
+        std.sys.OpenHow.Append
+    } else {
+        have = 0
+        std.sys.OpenHow.Truncate
+    }
+    let fd = try { std.sys.Fs.open(part, how)? } catch { e => fail Failure.io("writing $part", e) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let total = if answer.length is .Some(n) { n + have } else { 0 }
+    let done = have
+    loop {
+        if !buf.is_empty() {
+            try { std.sys.Fs.write_all(fd, buf.view_of())? } catch { e => fail Failure.io("writing $part", e) }
+            done += buf.len()
+            buf.clear()
+            report.progress(done, total, have)?
+        }
+        if !more_from(mut child, mut buf)? { break }
+    }
+    try { std.sys.Fs.sync(fd, .Stable)? } catch { e => fail Failure.io("writing $part", e) }
+    if done < total { fail Failure { message: "The download stopped early; start again to resume." } }
+    report.progress(done, done, have)?
+    .Everything
+}
+
+fn hash_file(path: str, mut report: Report) -> str needs { Host } fails { Failure, Cancelled } {
+    let fd = try { std.sys.Fs.open(path, .Read)? } catch { e => fail Failure.io("opening $path", e) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let total = try { std.sys.Fs.size(fd)? } catch { e => fail Failure.io("reading $path", e) }
+    let hash = std.crypto.Sha256.new()
+    let buf = std.bytes.Bytes.with_capacity(CHUNK)
+    let done: u64 = 0
+    loop {
+        read_chunk(fd, done, CHUNK, mut buf, "reading $path")?
+        if buf.is_empty() { break }
+        hash.update(buf.view_of())
+        done += buf.len()
+        report.progress(done, total, 0)?
+    }
+    std.enc.hex_str(hash.finish())
+}
+
+/// Replaces what is in `buf` with `len` bytes from `at` on, or fewer at the end of the file.
+fn read_chunk(fd: std.os.Fd, at: u64, len: u64, mut buf: std.bytes.Bytes, doing: str) needs { std.sys.Fs } fails { Failure } {
+    buf.clear()
+    while buf.len() < len {
+        let have = buf.len()
+        let n = try { std.sys.Fs.read_at(fd, at + have, len - have, mut buf)? } catch { e => fail Failure.io(doing, e) }
+        if n == 0 { break }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Writing
+// ---------------------------------------------------------------------------
+
+fn write_image(image: str, drive: Drive, mut report: Report) needs { Host } fails { Failure, Cancelled } {
+    let src = try { std.sys.Fs.open(image, .Read)? } catch { e => fail Failure.io("opening $image", e) }
+    defer std.sys.Fs.close_quiet(move src)
+    let total = try { std.sys.Fs.size(src)? } catch { e => fail Failure.io("reading $image", e) }
+    if total == 0 { fail Failure { message: "$image is empty." } }
+    if total > drive.size {
+        fail Failure { message: "The image is ${human_size(total)} but ${drive.label} only holds ${human_size(drive.size)}." }
+    }
+
+    report.stage(.Prepare)
+    note("Waiting for permission to write to the drive…")
+    let bus = system_bus()?
+    defer bus.close()
+    check_same(mut bus, drive)?
+    unmount_all(mut bus, drive.block, STOP)?
+    write_and_verify(src, open_device(mut bus, drive.block, STOP)?, total, mut report)?
+    try { rescan(mut bus, drive.block)? } catch {
+        Failure { message } => note("The drive was written, but asking the system to look at it again failed: $message")
+        Cancelled { .. } => note("The drive was already written.")
+    }
+}
+
+/// Copies `total` bytes to the drive, then reads them back from it and compares.
+fn write_and_verify(src: std.os.Fd, move dev: std.os.Fd, total: u64, mut report: Report) needs { Host } fails { Failure, Cancelled } {
+    defer std.sys.Fs.close_quiet(move dev)
+    report.stage(.Write)
+    let hash = std.crypto.Sha256.new()
+    let buf = std.bytes.Bytes.with_capacity(CHUNK)
+    let done: u64 = 0
+    let since_sync: u64 = 0
+    while done < total {
+        read_chunk(src, done, std.num.min(CHUNK, total - done), mut buf, "reading the image")?
+        if buf.is_empty() { fail Failure { message: "The image got shorter while it was written." } }
+        hash.update(buf.view_of())
+        try { std.sys.Fs.write_all(dev, buf.view_of())? } catch { e => fail Failure.io("writing to the drive (was it removed?)", e) }
+        done += buf.len()
+        since_sync += buf.len()
+        if since_sync >= SYNC_EVERY {
+            flush(dev)?
+            since_sync = 0
+        }
+        report.progress(done, total, 0)?
+    }
+    note("Flushing the last writes…")
+    flush(dev)?
+    let want = hash.finish()
+
+    report.stage(.Verify)
+    // Forget what is in memory, so that it is read from the drive.
+    let _ = try std.sys.advise_file(dev.borrow(), 0, 0, .DontNeed)
+    let back = std.crypto.Sha256.new()
+    done = 0
+    while done < total {
+        read_chunk(dev, done, std.num.min(CHUNK, total - done), mut buf, "reading the drive back")?
+        if buf.is_empty() { fail Failure { message: "The drive ended before the image did." } }
+        back.update(buf.view_of())
+        done += buf.len()
+        report.progress(done, total, 0)?
+    }
+    if back.finish() != want {
+        fail Failure { message: "What was read back from the drive doesn't match the image. The drive may be failing." }
+    }
+}
+
+fn flush(dev: std.os.Fd) needs { std.sys.Fs } fails { Failure } {
+    try { std.sys.Fs.sync(dev, .Stable)? } catch { e => fail Failure.io("flushing to the drive", e) }
+}
