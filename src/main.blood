@@ -1,0 +1,58 @@
+/// Omarchy Media Writer: writes an Omarchy edition to a USB drive. The program starts itself again
+/// for everything that takes time, so that the window never waits; see `desktop.blood` and
+/// `worker.blood`.
+namespace writer
+
+const HELP: str = "Usage: omarchy-media-writer [IMAGE.iso | --list-drives | --list-editions | --version]
+
+With no option, opens the window. Given an image file, opens it ready to write. Set OMW_INCLUDE_LOOP=1 to also offer loop
+devices as targets (for testing without a USB drive)."
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Unix } {
+    provide { std.Unsafe } { provide { Sock, std.os.Libc } { provide { Wire.Live } { provide { ui.WindowHost } { run(std.os.args()) } } } }
+}
+
+fn run(args: Vec<str>) -> u8 needs { Host, ui.WindowHost } {
+    std.sys.Process.ignore_sigpipe()
+    if args.is_empty() { return window_main(.None) }
+    let first = args[0].clone()
+    if first == JOB_FLAG { return job_main() }
+    if first == EDITIONS_FLAG { return editions_main() }
+    if first == PICK_FLAG { return pick_main() }
+    if first == SHOW_FLAG && args.len() == 2 { return show_main(args[1]) }
+    if first == "--version" { say("$BIN $VERSION"); return 0 }
+    if first == "--help" || first == "-h" { say(HELP); return 0 }
+    if first == "--list-drives" { return print_drives() }
+    if first == "--list-editions" { return print_editions() }
+    if !is_file(first) {
+        std.sys.Stdio.eprintln("$BIN: $first is not a file (try --help)")
+        return 1
+    }
+    window_main(.Some(first))
+}
+
+fn print_drives() -> u8 needs { Host } {
+    let drives = try {
+        let bus = system_bus()?
+        defer bus.close()
+        list_drives(mut bus)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("$e")
+            return 1
+        }
+    }
+    if drives.is_empty() { say("No removable drives found.") }
+    for d in drives { say("${padded(d.device, 12, true)} ${padded(human_size(d.size), 9, false)}  ${d.label}") }
+    0
+}
+
+fn print_editions() -> u8 needs { Host } {
+    let (list, live) = fetch_editions()
+    say(if live { "source: omarchy.org" } else { "source: built-in fallback" })
+    for e in list {
+        let size = if e.size is .Some(n) { human_size(n) } else { "?" }
+        say("${padded(e.hardware.id(), 11, true)} ${padded(e.version, 8, true)} ${padded(size, 8, false)}  ${e.url}")
+    }
+    0
+}

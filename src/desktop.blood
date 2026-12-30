@@ -1,0 +1,169 @@
+/// What the window asks of the desktop: whether it prefers a dark look, letting the user choose a
+/// file, and showing a file in its folder.
+namespace writer
+
+pub const EDITIONS_FLAG: str = "--fetch-editions"
+pub const PICK_FLAG: str = "--pick-file"
+pub const SHOW_FLAG: str = "--show-file"
+
+const PORTAL: str = "org.freedesktop.portal.Desktop"
+const PORTAL_PATH: str = "/org/freedesktop/portal/desktop"
+const IMAGE_FILTER: str = "Disk images (.iso, .img, .raw)"
+const IMAGE_PATTERNS: [str; 5] = ["*.iso", "*.ISO", "*.img", "*.IMG", "*.raw"]
+
+/// Knows whether the desktop prefers a dark look, without ever waiting for it.
+pub linear struct LookWatch {
+    bus: Bus
+    asked: u32
+}
+
+pub fn LookWatch.start() -> LookWatch needs { Host } fails { Failure } {
+    let bus = session_bus()?
+    let asked = try {
+        bus.watch("type='signal',sender='$PORTAL',interface='org.freedesktop.portal.Settings',member='SettingChanged',arg0='org.freedesktop.appearance'")?
+        bus.start(Method {
+            destination: PORTAL
+            path: PORTAL_PATH
+            interface: "org.freedesktop.portal.Settings"
+            member: "Read"
+            sig: "ss"
+            body: [Value.Text("org.freedesktop.appearance"), Value.Text("color-scheme")]
+        })?
+    } catch {
+        e => {
+            bus.close()
+            fail Failure { message: e.message() }
+        }
+    }
+    LookWatch { bus: move bus, asked }
+}
+
+/// Reads what came in. Returns whether the look should be dark, if that was said.
+pub fn LookWatch.turn(mut w: LookWatch) -> Option<bool> needs { Host } fails { CallError } {
+    let dark: Option<bool> = .None
+    while w.bus.next()? is .Some(m) {
+        if m.kind is .Reply && m.reply_to == w.asked && !m.body.is_empty() { dark = .Some(m.body[0].number() == 1) }
+        if m.member == "SettingChanged" && m.body.len() == 3 {
+            if m.body[1].text() == "color-scheme" { dark = .Some(m.body[2].number() == 1) }
+        }
+    }
+    dark
+}
+
+pub fn LookWatch.close(move w: LookWatch) needs { std.sys.Fs } {
+    let LookWatch { bus, .. } = move w
+    bus.close()
+}
+
+/// Reads the live list of editions.
+pub fn editions_main() -> u8 needs { Host } {
+    let (list, live) = fetch_editions()
+    Event.send(.Editions { list, live })
+    0
+}
+
+// ---------------------------------------------------------------------------
+// Choosing a file
+// ---------------------------------------------------------------------------
+
+/// Lets the user choose an image file, in the desktop's own window for that.
+pub fn pick_main() -> u8 needs { Host } {
+    let picked = try { pick_with_portal()? } catch {
+        CallError.Stopped => return 0
+        Failure { .. } | CallError.Refused { .. } | CallError.Broken { .. } => pick_with_program()
+    }
+    if picked is .Some(path) { if !path.is_empty() { Event.send(.Picked { path: path.clone() }) } }
+    if picked is .None { Event.send(.Trouble { text: "Install a desktop portal or zenity to choose a file here." }) }
+    0
+}
+
+/// Returns an empty path if the user chose nothing.
+fn pick_with_portal() -> Option<str> needs { Host } fails { Failure, CallError } {
+    let bus = session_bus()?
+    defer bus.close()
+    // The answer comes as a signal. Its sender and path are ours, so nothing else can match.
+    bus.watch("type='signal',sender='$PORTAL',interface='org.freedesktop.portal.Request',member='Response'")?
+    let patterns = Value.List([Value.Group([Value.Number(0), Value.Text(p.clone())]) for p in IMAGE_PATTERNS])
+    let filter = Value.Group([Value.Text(IMAGE_FILTER), patterns])
+    let folder = download_dir().into_bytes().into_vec()
+    folder.push(0)
+    let request = bus.call(Method {
+        destination: PORTAL
+        path: PORTAL_PATH
+        interface: "org.freedesktop.portal.FileChooser"
+        member: "OpenFile"
+        sig: "ssa{sv}"
+        body: [Value.Text(""), Value.Text("Choose an Image"), options([
+            ("handle_token", "s", Value.Text("omarchy_media_writer")),
+            ("filters", "a(sa(us))", Value.List([filter.clone()])),
+            ("current_filter", "(sa(us))", filter.clone()),
+            ("current_folder", "ay", Value.Bytes(folder)),
+        ])]
+        timeout_ms: .Some(25_000)
+    }, STOP)?
+    let handle = if request.is_empty() { "" } else { request[0].text() }
+    loop {
+        let m = bus.signal(STOP)?
+        if m.path != handle || m.body.len() != 2 { continue }
+        if m.body[0].number() != 0 { return .Some("") }
+        for (key, value) in m.body[1].entries() {
+            if key == "uris" { for uri in value.items() { if path_of(uri.text()) is .Some(path) { return .Some(path) } } }
+        }
+        return .Some("")
+    }
+}
+
+/// With a program, for desktops without a portal. Returns nothing if there is none.
+fn pick_with_program() -> Option<str> needs { Host } {
+    let patterns = std.text.join([p.clone() for p in IMAGE_PATTERNS], " ")
+    let argv: Vec<str> = if has_cmd("zenity") {
+        ["zenity", "--file-selection", "--title=Choose an Image", "--filename=${download_dir()}/", "--file-filter=$IMAGE_FILTER | $patterns"]
+    } else if has_cmd("kdialog") {
+        ["kdialog", "--title", "Choose an Image", "--getopenfilename", download_dir(), "$IMAGE_FILTER ($patterns)"]
+    } else { return .None }
+    .Some((capture(argv) ?? "").trim_matches("\n"))
+}
+
+/// The path that a `file://` address stands for.
+pub fn path_of(uri: str) -> Option<str> {
+    let .Some(rest) = after(uri, "file://") else { return .None }
+    // There may be the name of this computer in between.
+    let .Some((_, path)) = cut(rest, "/") else { return .None }
+    .Some(unescaped("/$path"))
+}
+
+/// A path as a `file://` address.
+pub fn uri_of(path: str) -> str {
+    let out = "file://"
+    let bytes: [u8] = path
+    for b in bytes {
+        if std.text.is_ascii_alnum(b) || b == '/' || b == '.' || b == '-' || b == '_' || b == '~' { out.push_byte(b) }
+        else {
+            out.push("%")
+            out.push(std.enc.hex_str([b]))
+        }
+    }
+    out
+}
+
+/// Shows a file in the file manager, or its folder if the file manager can't do that.
+pub fn show_main(path: str) -> u8 needs { Host } {
+    try {
+        let bus = session_bus()?
+        defer bus.close()
+        let _ = bus.call(Method {
+            destination: "org.freedesktop.FileManager1"
+            path: "/org/freedesktop/FileManager1"
+            interface: "org.freedesktop.FileManager1"
+            member: "ShowItems"
+            sig: "ass"
+            body: [Value.List([Value.Text(uri_of(path))]), Value.Text("")]
+            timeout_ms: .Some(10_000)
+        }, .None)?
+    } catch {
+        Failure { .. } | CallError.Refused { .. } | CallError.Broken { .. } | CallError.Stopped => {
+            if !launch(["xdg-open", parent(path) ?? "/"]) { return 1 }
+        }
+    }
+    0
+}

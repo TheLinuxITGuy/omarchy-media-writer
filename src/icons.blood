@@ -1,0 +1,126 @@
+/// The icons, drawn as strokes on a grid of 16 by 16.
+namespace writer
+
+@derive(Copy, Eq)
+pub enum Icon { Computer, Disks, Phone, Download, Folder, Erase, Next, Back, Info, Check, Warning, Ring, Usb }
+
+/// Draws on the grid.
+@derive(Copy)
+struct Pen {
+    scale: f32
+    ink: ui.Color
+    width: f32
+}
+
+fn Pen.point(p: Pen, x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(x * p.scale, y * p.scale) }
+fn Pen.style(p: Pen) -> ui.canvas.StrokeStyle { ui.canvas.StrokeStyle { width: p.width * p.scale, ink: p.ink, caps: ui.CAP_ROUND } }
+fn Pen.thin(p: Pen, width: f32) -> Pen { Pen { width, ..p } }
+
+fn Pen.line(p: Pen, mut c: ui.canvas.Ctx, x0: f32, y0: f32, x1: f32, y1: f32) {
+    c.line(p.point(x0, y0), p.point(x1, y1), p.style())
+}
+
+fn Pen.dot(p: Pen, mut c: ui.canvas.Ctx, x: f32, y: f32, size: f32) { p.thin(size).line(mut c, x, y, x + 0.01, y) }
+
+/// Part of a circle, clockwise from `from`, in quarters of a turn that start at the right.
+fn Pen.arc(p: Pen, mut c: ui.canvas.Ctx, x: f32, y: f32, r: f32, from: f32, to: f32) {
+    let quarter = 1.5707964f32
+    c.arc(p.point(x, y), r * p.scale, from * quarter, to * quarter, p.style())
+}
+
+/// The outline of a box with round corners; the coordinates are the middle of the stroke.
+fn Pen.frame(p: Pen, mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, r: f32) {
+    p.line(mut c, x + r, y, x + w - r, y)
+    p.line(mut c, x + w, y + r, x + w, y + h - r)
+    p.line(mut c, x + r, y + h, x + w - r, y + h)
+    p.line(mut c, x, y + r, x, y + h - r)
+    p.arc(mut c, x + r, y + r, r, 2.0, 3.0)
+    p.arc(mut c, x + w - r, y + r, r, 3.0, 4.0)
+    p.arc(mut c, x + w - r, y + h - r, r, 0.0, 1.0)
+    p.arc(mut c, x + r, y + h - r, r, 1.0, 2.0)
+}
+
+fn Icon.paint(i: Icon, p: Pen, mut c: ui.canvas.Ctx) {
+    match i {
+        .Computer => {
+            p.frame(mut c, 1.0, 1.6, 14.0, 10.4, 1.8)
+            p.thin(1.6).line(mut c, 5.0, 15.0, 11.0, 15.0)
+        }
+        .Disks => {
+            p.frame(mut c, 1.4, 1.4, 9.2, 9.8, 1.6)
+            p.thin(1.5).arc(mut c, 6.0, 5.4, 1.9, 0.0, 4.0)
+            p.line(mut c, 5.4, 14.6, 12.8, 14.6)
+            p.arc(mut c, 12.8, 12.8, 1.8, 0.0, 1.0)
+            p.line(mut c, 14.6, 12.8, 14.6, 5.6)
+        }
+        .Phone => {
+            p.frame(mut c, 3.0, 1.0, 10.0, 14.0, 1.8)
+            p.thin(0.8).line(mut c, 6.4, 12.6, 9.6, 12.6)
+        }
+        .Download => {
+            p.line(mut c, 8.0, 1.4, 8.0, 10.4)
+            p.line(mut c, 3.8, 6.4, 8.0, 10.6)
+            p.line(mut c, 12.2, 6.4, 8.0, 10.6)
+            p.line(mut c, 2.4, 14.8, 13.6, 14.8)
+        }
+        .Folder => {
+            // The back with its tab, then the front that is folded down.
+            p.line(mut c, 1.2, 12.6, 1.2, 3.4)
+            p.arc(mut c, 2.8, 3.4, 1.6, 2.0, 3.0)
+            p.line(mut c, 2.8, 1.8, 5.8, 1.8)
+            p.line(mut c, 5.8, 1.8, 7.6, 3.6)
+            p.line(mut c, 7.6, 3.6, 11.4, 3.6)
+            p.arc(mut c, 11.4, 5.2, 1.6, 3.0, 4.0)
+            p.line(mut c, 13.0, 5.2, 13.0, 6.6)
+            p.line(mut c, 5.4, 7.0, 15.0, 7.0)
+            p.line(mut c, 15.0, 7.0, 12.8, 13.6)
+            p.line(mut c, 12.8, 13.6, 2.2, 13.6)
+            p.line(mut c, 2.2, 13.6, 5.4, 7.0)
+        }
+        .Erase => {
+            p.line(mut c, 1.0, 7.0, 1.0, 1.0)
+            p.line(mut c, 1.0, 1.0, 8.6, 1.0)
+            p.line(mut c, 4.0, 10.0, 4.0, 4.0)
+            p.line(mut c, 4.0, 4.0, 11.6, 4.0)
+            p.frame(mut c, 7.0, 7.0, 8.0, 8.0, 1.2)
+            p.thin(1.6).line(mut c, 9.5, 9.5, 12.5, 12.5)
+            p.thin(1.6).line(mut c, 12.5, 9.5, 9.5, 12.5)
+        }
+        .Next => {
+            p.line(mut c, 5.4, 3.0, 10.6, 8.0)
+            p.line(mut c, 10.6, 8.0, 5.4, 13.0)
+        }
+        .Back => {
+            p.line(mut c, 10.6, 3.0, 5.4, 8.0)
+            p.line(mut c, 5.4, 8.0, 10.6, 13.0)
+        }
+        .Info => {
+            p.arc(mut c, 8.0, 8.0, 7.0, 0.0, 4.0)
+            p.dot(mut c, 8.0, 4.9, 2.2)
+            p.line(mut c, 8.0, 7.9, 8.0, 11.2)
+        }
+        .Check => {
+            p.line(mut c, 2.6, 8.8, 6.0, 12.2)
+            p.line(mut c, 6.0, 12.2, 13.4, 3.8)
+        }
+        .Warning => {
+            p.line(mut c, 8.0, 1.8, 15.0, 14.2)
+            p.line(mut c, 15.0, 14.2, 1.0, 14.2)
+            p.line(mut c, 1.0, 14.2, 8.0, 1.8)
+            p.thin(1.6).line(mut c, 8.0, 6.6, 8.0, 9.4)
+            p.dot(mut c, 8.0, 11.8, 1.7)
+        }
+        .Ring => p.arc(mut c, 8.0, 8.0, 6.6, 0.0, 4.0)
+        .Usb => {
+            p.frame(mut c, 1.0, 2.1, 14.0, 11.8, 1.9)
+            p.line(mut c, 1.6, 12.8, 14.4, 12.8)
+            p.thin(1.0).line(mut c, 3.6, 10.5, 12.4, 10.5)
+        }
+    }
+}
+
+pub fn icon(mut v: ui.View<Msg>, key: str, i: Icon, size: f32, ink: ui.Color) {
+    let pen = Pen { scale: size / 16.0, ink, width: 2.0 }
+    v.canvas_static(key, ui.Size { w: size, h: size }) { mut c => i.paint(pen, mut c) }
+    v.decorative()
+}

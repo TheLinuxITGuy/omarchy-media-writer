@@ -1,0 +1,294 @@
+/// The looks of the window, made from the palette, and the controls it is built from.
+namespace writer
+
+pub const BODY_PT: f32 = 14.6
+pub const SMALL_PT: f32 = 12.0
+const CORNER: f32 = 12.0
+
+fn px(pt: f32) -> ui.Sizing { ui.Sizing.fixed(pt) }
+
+/// Styles for one frame.
+@derive(Copy)
+pub struct Look {
+    p: Palette
+    text: ui.StyleId
+    dim: ui.StyleId
+    small: ui.StyleId
+    strong: ui.StyleId
+    centered: ui.StyleId
+    small_centered: ui.StyleId
+    page_title: ui.StyleId
+    hero: ui.StyleId
+    stage: ui.StyleId
+    percent: ui.StyleId
+    card: ui.StyleId
+    line: ui.StyleId
+    row: ui.StyleId
+    round: ui.StyleId
+}
+
+pub fn font(pt: f32, face: u8) -> ui.Font { ui.Font.sized(pt, face) }
+
+fn ink(mut v: ui.View<Msg>, color: ui.Color, pt: f32, face: u8, align: ui.TextAlign) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(color), font: font(pt, face), text_align: .Some(align) })
+}
+
+pub fn Look.new(mut v: ui.View<Msg>, p: Palette) -> Look {
+    Look {
+        p
+        text: ink(mut v, p.text, BODY_PT, ui.FACE_REGULAR, .Left)
+        dim: ink(mut v, p.dim(), BODY_PT, ui.FACE_REGULAR, .Left)
+        small: ink(mut v, p.dim(), SMALL_PT, ui.FACE_REGULAR, .Left)
+        strong: ink(mut v, p.text, BODY_PT, ui.FACE_BOLD, .Left)
+        centered: ink(mut v, p.tint(0.75), BODY_PT, ui.FACE_REGULAR, .Center)
+        small_centered: ink(mut v, p.dim(), SMALL_PT, ui.FACE_REGULAR, .Center)
+        page_title: ink(mut v, p.text, BODY_PT, ui.FACE_BOLD, .Center)
+        hero: ink(mut v, p.text, 26.0, ui.FACE_BOLD, .Center)
+        stage: ink(mut v, p.text, 20.0, ui.FACE_BOLD, .Center)
+        percent: ink(mut v, p.accent, 54.0, ui.FACE_BOLD, .Center)
+        card: v.style(ui.Style { radius: CORNER, bg: .Some(p.card), clip_children: true, border_w: 1.0, border: .Some(p.card_tint(if p.dark { 0.0 } else { 0.09 })) })
+        line: v.style(ui.Style { bg: .Some(mix(p.card, if p.dark { p.bg } else { p.text }, if p.dark { 0.75 } else { 0.09 })) })
+        row: v.style(ui.Style {
+            bg: .Some(ui.Color.clear())
+            hover_bg: .Some(p.card_tint(0.04))
+            pressed_bg: .Some(p.card_tint(0.09))
+            border_w: 1.5
+            border: .Some(ui.Color.clear())
+            // Keyboard focus must be easy to see.
+            pressed_border: .Some(p.accent)
+            radius: CORNER
+        })
+        round: v.style(ui.Style { corners: .Circle, bg: .Some(ui.Color.clear()), hover_bg: .Some(p.tint(0.08)), pressed_bg: .Some(p.tint(0.16)) })
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Tone {
+    Suggested
+    Danger
+    /// Only its label shows until it is touched.
+    Flat
+    /// The harmless answer to a question.
+    Quiet
+}
+
+/// A button with round ends. One that is out of use only keeps its look.
+pub fn pill(mut v: ui.View<Msg>, l: Look, key: str, label: str, tone: Tone, enabled: bool, msg: Msg) {
+    let w = std.f32.ceil(v.measure_text(label, font(BODY_PT, ui.FACE_BOLD))) + 56.0
+    wide(mut v, l, key, label, tone, enabled, px(w), 40.0, 20.0, msg)
+}
+
+/// A button as wide as `w` says.
+fn wide(mut v: ui.View<Msg>, l: Look, key: str, label: str, tone: Tone, enabled: bool, w: ui.Sizing, h: f32, radius: f32, msg: Msg) {
+    let p = l.p
+    let (behind, color) = match tone {
+        .Suggested => (p.button, p.on_button)
+        .Danger => (p.danger, p.on_danger)
+        .Flat => (p.bg, p.text)
+        .Quiet => (p.panel_tint(0.1), p.text)
+    }
+    let loud = tone is .Suggested | .Danger
+    let plain = ui.Style { radius, bg: .Some(if enabled { behind } else { mix(p.bg, behind, 0.5) }), border_w: 2.0, border: .Some(ui.Color.clear()) }
+    let style = v.style(if enabled {
+        ui.Style {
+            hover_bg: .Some(mix(behind, p.text, 0.08))
+            pressed_bg: .Some(mix(behind, p.text, 0.18))
+            pressed_border: .Some(if loud { p.text } else { p.accent })
+            ..plain
+        }
+    } else { plain })
+    let words = v.style(ui.Style { color: .Some(if enabled { color } else { mix(p.bg, color, 0.6) }), font: font(BODY_PT, ui.FACE_BOLD), text_align: .Some(.Center) })
+    v.row(key, ui.Box { w, h: px(h), align: .Center, justify: .Center, style }) { mut v => v.text("label", label, words) }
+    if enabled { v.on_click(msg.clone()) } else { v.describe(ui.DISABLED, "") }
+    v.describe_label(label)
+}
+
+/// One line in the middle of the room there is.
+pub fn centered(mut v: ui.View<Msg>, key: str, text: str, style: ui.StyleId) { v.text_box(key, text, .Fill, .Hug, style) }
+
+/// As many lines as `text` needs in `width`, each in the middle. The toolkit breaks lines by
+/// itself, but only puts the first of them in the middle.
+pub fn paragraph(mut v: ui.View<Msg>, key: str, text: str, style: ui.StyleId, width: f32) {
+    let f = v.lookup_style(style).font
+    let lines = broken_lines(text, width) { s => v.measure_text(s, f) }
+    v.col(key, ui.Box { w: px(width), gap: 2.0 }) { mut v =>
+        let i: u64 = 0
+        for line in lines {
+            centered(mut v, "$i", if line.is_empty() { " " } else { line }, style)
+            i += 1
+        }
+    }
+}
+
+/// Breaks text into lines that `measure` finds no wider than `width`: between words, or within a
+/// word that is too long by itself.
+pub fn broken_lines(text: str, width: f32, measure: (str) -> f32) -> Vec<str> {
+    let out: Vec<str> = []
+    for paragraph in text.lines() {
+        let line = ""
+        for word in paragraph.split(" ") {
+            let longer = if line.is_empty() { word.clone() } else { "$line $word" }
+            if measure(longer) <= width {
+                line = longer
+                continue
+            }
+            if !line.is_empty() { out.push(line) }
+            line = word.clone()
+            while measure(line) > width {
+                // The longest start that fits, but at least one letter.
+                let end = line.decode_char(0).len
+                while end < line.len {
+                    let next = end + line.decode_char(end).len
+                    if measure(line[0..next].clone()) > width { break }
+                    end = next
+                }
+                if end == line.len { break }
+                out.push(line[0..end].clone())
+                line = line[end..line.len].clone()
+            }
+        }
+        out.push(line)
+    }
+    out
+}
+
+/// A round button with an icon.
+pub fn icon_button(mut v: ui.View<Msg>, l: Look, key: str, i: Icon, label: str, msg: Msg) {
+    v.row(key, ui.Box { w: px(34.0), h: px(34.0), align: .Center, justify: .Center, style: l.round }) { mut v =>
+        icon(mut v, "icon", i, 16.0, l.p.text)
+    }
+    v.on_click(msg.clone())
+    v.describe_label(label)
+}
+
+pub fn badge(mut v: ui.View<Msg>, l: Look, i: Icon) {
+    let style = v.style(ui.Style { radius: CORNER, bg: .Some(mix(l.p.card, l.p.accent, 0.16)) })
+    v.row("badge", ui.Box { w: px(44.0), h: px(44.0), align: .Center, justify: .Center, style }) { mut v =>
+        icon(mut v, "icon", i, 22.0, l.p.accent)
+    }
+}
+
+/// Rows below each other on one card.
+pub fn card(mut v: ui.View<Msg>, l: Look, key: str, rows: (mut ui.View<Msg>) -> ()) {
+    v.col(key, ui.Box { style: l.card }) { mut v => rows(mut v) }
+}
+
+pub fn divider(mut v: ui.View<Msg>, l: Look, key: str) { v.rect(key, ui.Box { h: px(1.0), style: l.line }) }
+
+/// The heading over a card, and a line about it.
+pub fn group_title(mut v: ui.View<Msg>, l: Look, key: str, title: str, about: str) {
+    v.col(key, ui.Box { gap: 4.0, pad: ui.Insets { left: 0.0, top: 24.0, right: 0.0, bottom: 10.0 } }) { mut v =>
+        v.text("title", title, l.strong)
+        v.describe_heading()
+        if !about.is_empty() { v.text("about", about, l.small) }
+    }
+}
+
+/// Two lines of text, the second one smaller.
+fn two_lines(mut v: ui.View<Msg>, l: Look, first: str, second: str) {
+    v.col("lines", ui.Box { gap: 3.0, pad: ui.Insets.xy(0.0, 8.0) }) { mut v =>
+        v.text("first", first, l.text)
+        if !second.is_empty() { v.text("second", second, l.small) }
+    }
+}
+
+/// A row that opens something: an icon, two lines and a word at the end.
+pub fn link_row(mut v: ui.View<Msg>, l: Look, key: str, i: Icon, title: str, about: str, end: str, msg: Msg) {
+    v.row(key, ui.Box { min_h: 56.0, align: .Center, gap: 12.0, pad: ui.Insets.xy(12.0, 0.0), style: l.row }) { mut v =>
+        badge(mut v, l, i)
+        two_lines(mut v, l, title, about)
+        if !end.is_empty() {
+            let w = std.f32.ceil(v.measure_text(end, font(BODY_PT, ui.FACE_REGULAR))) + 2.0
+            v.text_box("end", end, px(w), .Hug, l.dim)
+        }
+        icon(mut v, "next", .Next, 16.0, l.p.text)
+    }
+    v.on_click(msg.clone())
+    v.describe_label(title)
+}
+
+/// A name and its value.
+pub fn fact_row(mut v: ui.View<Msg>, l: Look, key: str, name: str, value: str) {
+    v.col(key, ui.Box { min_h: 56.0, justify: .Center, gap: 3.0, pad: ui.Insets.xy(14.0, 8.0) }) { mut v =>
+        v.text("name", name, l.small)
+        v.text("value", value, l.text)
+    }
+}
+
+/// One drive to choose from, or the only one there is.
+pub fn drive_row(mut v: ui.View<Msg>, l: Look, d: Drive, chosen: bool) {
+    let p = l.p
+    let ring = v.style(ui.Style {
+        corners: .Circle
+        bg: .Some(if chosen { p.on_button } else { p.card_tint(0.08) })
+        border_w: if chosen { 6.0 } else { 2.0 }
+        border: .Some(if chosen { p.button } else { p.card_tint(0.3) })
+    })
+    v.row(d.block, ui.Box { min_h: 56.0, align: .Center, gap: 14.0, pad: ui.Insets.xy(14.0, 0.0), style: l.row }) { mut v =>
+        v.rect("ring", ui.Box { w: px(20.0), h: px(20.0), style: ring })
+        two_lines(mut v, l, d.title(), d.device)
+    }
+    v.on_click(.Choose(d.block.clone()))
+    v.describe_radio(chosen)
+    v.describe_label(d.title())
+}
+
+pub fn switch_row(mut v: ui.View<Msg>, l: Look, key: str, title: str, about: str, on: bool, msg: Msg) {
+    let p = l.p
+    let track = v.style(ui.Style { corners: .Capsule, bg: .Some(if on { p.button } else { p.card_tint(0.2) }) })
+    let knob = v.style(ui.Style { corners: .Circle, bg: .Some(if on { p.on_button } else { mix(p.card, p.text, if p.dark { 0.85 } else { 0.0 }) }) })
+    v.row(key, ui.Box { min_h: 56.0, align: .Center, gap: 12.0, pad: ui.Insets.xy(14.0, 0.0), style: l.row }) { mut v =>
+        two_lines(mut v, l, title, about)
+        v.row("track", ui.Box { w: px(46.0), h: px(26.0), align: .Center, justify: if on { .End } else { .Start }, pad: ui.Insets.xy(3.0, 0.0), style: track }) { mut v =>
+            v.rect("knob", ui.Box { w: px(20.0), h: px(20.0), style: knob })
+        }
+    }
+    v.on_click(msg.clone())
+    v.describe_switch(on)
+    v.describe_label(title)
+}
+
+/// How far along something is, from 0 to 1; without a number the bar only shows that it goes on.
+pub fn progress_bar(mut v: ui.View<Msg>, l: Look, key: str, width: f32, part: Option<f32>, ticks: u64) {
+    let p = l.p
+    let track = v.style(ui.Style { radius: 5.0, bg: .Some(p.tint(0.12)), clip_children: true })
+    let bar = v.style(ui.Style { radius: 5.0, bg: .Some(p.accent) })
+    let (from, w) = if part is .Some(x) { (0.0f32, width * std.f32.clamp(x, 0.0, 1.0)) } else {
+        // A block that goes back and forth.
+        let step = (ticks % 60).to_f32() / 30.0
+        let at = if step > 1.0 { 2.0 - step } else { step }
+        (at * width * 0.8, width * 0.2)
+    }
+    v.row(key, ui.Box { w: px(width), h: px(10.0), style: track }) { mut v =>
+        v.spacer("before", px(from), px(1.0))
+        v.rect("bar", ui.Box { w: px(w), h: px(10.0), style: bar })
+    }
+    if part is .Some(x) { v.describe_range(x * 100.0, 0.0, 100.0) }
+}
+
+/// The icon of this program, 128 points on each side times `scale`.
+pub fn app_icon(mut v: ui.View<Msg>, key: str, scale: f32) {
+    let k = scale
+    let back = v.style(ui.Style { radius: 26.0 * k, gradient: .Some(ui.Gradient { from: rgb(0x2b2b2b), to: rgb(0x141414), vertical: true }) })
+    let plug = v.style(ui.Style { radius: 3.0 * k, bg: .Some(rgb(0xd9d9d9)) })
+    let stick = v.style(ui.Style { radius: 10.0 * k, gradient: .Some(ui.Gradient { from: rgb(0xf6a623), to: rgb(0xe07b0c), vertical: true }) })
+    v.stack(key, ui.Box { w: px(112.0 * k), h: px(112.0 * k), style: back }) { mut v =>
+        v.decorative()
+        v.col("plug-at", ui.Box { pad: ui.Insets { left: 42.0 * k, top: 14.0 * k, right: 0.0, bottom: 0.0 } }) { mut v =>
+            v.rect("plug", ui.Box { w: px(28.0 * k), h: px(22.0 * k), style: plug })
+        }
+        v.col("stick-at", ui.Box { pad: ui.Insets { left: 32.0 * k, top: 34.0 * k, right: 0.0, bottom: 0.0 } }) { mut v =>
+            v.rect("stick", ui.Box { w: px(48.0 * k), h: px(64.0 * k), style: stick })
+        }
+        v.canvas_static("marks", ui.Size { w: 112.0 * k, h: 112.0 * k }) { mut c =>
+            let pen = Pen { scale: k, ink: rgb(0x1a1a1a), width: 7.0 }
+            pen.line(mut c, 56.0, 48.0, 56.0, 74.0)
+            pen.line(mut c, 45.0, 64.0, 56.0, 75.0)
+            pen.line(mut c, 67.0, 64.0, 56.0, 75.0)
+            let hole = Pen { ink: rgb(0x6b6b6b), width: 6.0, ..pen }
+            hole.dot(mut c, 51.0, 23.0, 6.0)
+            hole.dot(mut c, 61.0, 23.0, 6.0)
+            Pen { ink: rgb(0x1a1a1a).with_alpha(0.55), width: 5.0, ..pen }.line(mut c, 46.5, 86.5, 65.5, 86.5)
+        }
+    }
+}

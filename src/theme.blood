@@ -1,0 +1,164 @@
+/// The colors: those of the current Omarchy theme, or a dark or light set on other desktops.
+namespace writer
+
+@derive(Copy, Eq)
+pub struct Palette {
+    dark: bool
+    bg: ui.Color
+    /// Behind a group of rows, and behind a question.
+    card: ui.Color
+    panel: ui.Color
+    text: ui.Color
+    /// For icons and large numbers, and for the button to press next with the text on it.
+    accent: ui.Color
+    button: ui.Color
+    on_button: ui.Color
+    good: ui.Color
+    bad: ui.Color
+    /// For the button that erases something, with the text on it.
+    danger: ui.Color
+    on_danger: ui.Color
+}
+
+fn rgb(v: u32) -> ui.Color { ui.Color.from_rgb(v, 1.0) }
+
+pub fn plain_palette(dark: bool) -> Palette {
+    if dark {
+        Palette {
+            dark: true
+            bg: rgb(0x222226)
+            card: rgb(0x343437)
+            panel: rgb(0x36363a)
+            text: rgb(0xffffff)
+            accent: rgb(0x78aeed)
+            button: rgb(0x3584e4)
+            on_button: rgb(0xffffff)
+            good: rgb(0x8ff0a4)
+            bad: rgb(0xff7b63)
+            danger: rgb(0xc01c28)
+            on_danger: rgb(0xffffff)
+        }
+    } else {
+        Palette {
+            dark: false
+            bg: rgb(0xfafafb)
+            card: rgb(0xffffff)
+            panel: rgb(0xfafafb)
+            text: rgb(0x2e2e33)
+            accent: rgb(0x1c71d8)
+            button: rgb(0x3584e4)
+            on_button: rgb(0xffffff)
+            good: rgb(0x1b8553)
+            bad: rgb(0xc01c28)
+            danger: rgb(0xe01b24)
+            on_danger: rgb(0xffffff)
+        }
+    }
+}
+
+pub fn mix(a: ui.Color, b: ui.Color, t: f32) -> ui.Color { ui.Color.mix_srgb(a, b, t) }
+
+/// Text that matters less.
+pub fn Palette.dim(p: Palette) -> ui.Color { mix(p.bg, p.text, 0.6) }
+
+/// The window's color with `amount` of the text's.
+pub fn Palette.tint(p: Palette, amount: f32) -> ui.Color { mix(p.bg, p.text, amount) }
+
+/// The same on a card and on a question.
+pub fn Palette.card_tint(p: Palette, amount: f32) -> ui.Color { mix(p.card, p.text, amount) }
+pub fn Palette.panel_tint(p: Palette, amount: f32) -> ui.Color { mix(p.panel, p.text, amount) }
+
+/// How bright a color is, from 0 to 1.
+fn luma(c: ui.Color) -> f32 { 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b }
+
+/// How well two colors can be told apart, from 1 to 21.
+pub fn contrast(a: ui.Color, b: ui.Color) -> f32 {
+    let x = luma(a) + 0.05
+    let y = luma(b) + 0.05
+    if x > y { x / y } else { y / x }
+}
+
+// ---------------------------------------------------------------------------
+// Omarchy
+// ---------------------------------------------------------------------------
+
+/// The current Omarchy theme file, or an empty text on other desktops.
+pub fn omarchy_theme() -> str needs { std.sys.Env, std.sys.Fs } {
+    for dir in [xdg_dir("XDG_STATE_HOME", ".local/state"), xdg_dir("XDG_CONFIG_HOME", ".config")] {
+        if read(join(dir, "omarchy/current/theme/colors.toml")) is .Some(text) { return text.clone() }
+    }
+    ""
+}
+
+/// Looks up `key = "value"` in a flat TOML file.
+fn setting(text: str, key: str) -> Option<str> {
+    for line in text.lines() {
+        if cut(line, "=") is .Some((k, v)) {
+            if k.trim() != key { continue }
+            let value = v.trim()
+            for quote in ["\"", "'"] {
+                if after(value, quote) is .Some(rest) { if cut(rest, quote) is .Some((inside, _)) { return .Some(inside.clone()) } }
+            }
+            return .Some(value)
+        }
+    }
+    .None
+}
+
+/// A color written as `#rgb`, `#rrggbb` or `#rrggbbaa`.
+pub fn read_color(value: str) -> Option<ui.Color> {
+    let .Some(hex) = after(value, "#") else { return .None }
+    let bytes: [u8] = hex
+    if bytes.len != 3 && bytes.len != 6 && bytes.len != 8 { return .None }
+    let v: u32 = 0
+    for b in bytes[0..std.num.min(bytes.len, 6)] {
+        let digit = if b >= '0' && b <= '9' { b - '0' }
+            else if b >= 'a' && b <= 'f' { b - 'a' + 10 }
+            else if b >= 'A' && b <= 'F' { b - 'A' + 10 }
+            else { return .None }
+        v = v * 16 + digit.to_u32()
+        if bytes.len == 3 { v = v * 16 + digit.to_u32() }
+    }
+    .Some(rgb(v))
+}
+
+fn theme_color(text: str, key: str) -> Option<ui.Color> { read_color(setting(text, key) ?? "") }
+
+/// Text on `behind`: the first of these that can be read, or the better of black and white.
+fn readable_on(behind: ui.Color, first: ui.Color) -> ui.Color {
+    if contrast(first, behind) >= 3.0 { return first }
+    if contrast(rgb(0xffffff), behind) > contrast(rgb(0x000000), behind) { rgb(0xffffff) } else { rgb(0x000000) }
+}
+
+/// The colors to use: the Omarchy theme's where it has them. `prefers_dark` is what the desktop
+/// says, which counts if the theme doesn't say.
+pub fn make_palette(theme: str, prefers_dark: bool) -> Palette {
+    let bg = theme_color(theme, "background")
+    let text = theme_color(theme, "foreground")
+    let mode = setting(theme, "mode") ?? ""
+    let dark = if mode == "light" { false }
+        else if mode == "dark" { true }
+        else if bg is .Some(b) { luma(b) < 0.2 }
+        else { prefers_dark }
+    let base = plain_palette(dark)
+    let named = theme_color(theme, "accent")
+    let accent = if named is .Some(_) { named } else { theme_color(theme, "blue") }
+    let red = theme_color(theme, "red")
+    let card = theme_color(theme, "lighter_background")
+    let button = accent ?? base.button
+    let danger = red ?? base.danger
+    Palette {
+        dark
+        bg: bg ?? base.bg
+        card: card ?? (if bg is .Some(b) { mix(b, text ?? base.text, 0.06) } else { base.card })
+        panel: card ?? (if bg is .Some(b) { mix(b, text ?? base.text, 0.1) } else { base.panel })
+        text: text ?? base.text
+        accent: accent ?? base.accent
+        button
+        on_button: readable_on(button, if accent is .Some(_) { bg ?? base.on_button } else { base.on_button })
+        good: base.good
+        bad: red ?? base.bad
+        danger
+        on_danger: readable_on(danger, base.on_danger)
+    }
+}

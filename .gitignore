@@ -1,1 +1,6 @@
-/target
+# Build output and the downloaded compiler
+/build/
+/.toolchain/
+
+# Left over from the Rust version
+/target/

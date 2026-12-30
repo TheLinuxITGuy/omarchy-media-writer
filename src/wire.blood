@@ -1,0 +1,72 @@
+/// The two things that talking to a message bus needs from the system beyond plain files: waiting
+/// for several files at once, and receiving an open file over a socket.
+namespace writer
+
+pub service Wire {
+    /// Waits until one of these files has something to read or was closed at its other end, for
+    /// `timeout_ms` at most (-1: forever). Returns which ones, the first as bit 0.
+    fn readable(files: [i32], timeout_ms: i32) -> u64
+
+    /// Takes in what a socket has, and the open files that came with it.
+    fn receive(socket: i32, mut into: std.bytes.Bytes, mut files: Vec<std.os.Fd>) -> u64 fails { std.os.Errno }
+}
+
+extern service Sock {
+    fn recvmsg(fd: i32, msg: std.ffi.MutPtr<u64>, flags: i32) -> i64 fails { std.os.Errno } = "recvmsg"
+    fn calloc(n: std.ffi.CSize, size: std.ffi.CSize) -> std.ffi.MutPtr<u64> = "calloc"
+    fn free(p: std.ffi.MutPtr<u64>) = "free"
+}
+
+const MSG_CMSG_CLOEXEC: i32 = 0x40000000
+/// `SCM_RIGHTS` after `SOL_SOCKET`, as the two 32-bit fields of a `cmsghdr` read as one word.
+const FILES_FOLLOW: u64 = 1 | (1 << 32)
+
+// One block of memory holds everything `recvmsg` works on, in words of 8 bytes: `struct msghdr`,
+// one `struct iovec`, room for control messages, and the data.
+const IOVEC: u64 = 7
+const CONTROL: u64 = 9
+const CONTROL_WORDS: u64 = 16
+const DATA: u64 = 25
+const DATA_WORDS: u64 = 4096
+
+pub layer Wire.Live: Wire needs { Sock, std.Unsafe, std.os.Libc } {
+    fn readable(files: [i32], timeout_ms: i32) -> u64 {
+        let batch = std.os.poll_batch(-1, 0)
+        let count = std.num.min(files.len, 16)
+        for i in 0..count { batch.items[i] = std.os.PollFd { fd: files[i], events: std.os.POLLIN, revents: 0 } }
+        // An interrupted wait counts as one without news; every caller waits in a loop.
+        let _ = try std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(count), timeout_ms)
+        let ready: u64 = 0
+        for i in 0..count { if batch.items[i].revents != 0 { ready = ready | (1 << i) } }
+        ready
+    }
+
+    fn receive(socket: i32, mut into: std.bytes.Bytes, mut files: Vec<std.os.Fd>) -> u64 fails { std.os.Errno } {
+        let p = Sock.calloc(std.ffi.CSize.from_u64(DATA + DATA_WORDS), std.ffi.CSize.from_u64(8))
+        defer Sock.free(p)
+        let start = p.raw()
+        p.write_at(2, start + IOVEC * 8)
+        p.write_at(3, 1)
+        p.write_at(4, start + CONTROL * 8)
+        p.write_at(5, CONTROL_WORDS * 8)
+        p.write_at(IOVEC, start + DATA * 8)
+        p.write_at(IOVEC + 1, DATA_WORDS * 8)
+        let n = Sock.recvmsg(socket, p, MSG_CMSG_CLOEXEC)?.to_u64()
+        let i: u64 = 0
+        while i * 8 < n {
+            into.push_u64_le(p.read_at(DATA + i))
+            i += 1
+        }
+        into.truncate(into.len() - (i * 8 - n))
+        // The kernel says how much control data there is; its first word is the length with the
+        // header, and two files share a word.
+        if p.read_at(5) >= 16 && p.read_at(CONTROL + 1) == FILES_FOLLOW {
+            let count = (p.read_at(CONTROL) - 16) / 4
+            for k in 0..count {
+                let word = p.read_at(CONTROL + 2 + k / 2)
+                files.push_linear(std.os.from_raw(((word >> (k % 2 * 32)) & 0xffff_ffff).to_i32()))
+            }
+        }
+        n
+    }
+}

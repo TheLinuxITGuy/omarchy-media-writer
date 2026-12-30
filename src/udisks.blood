@@ -1,0 +1,250 @@
+/// Removable drives through UDisks2 on the system bus.
+///
+/// Writing never needs root: UDisks opens the drive for us after polkit asked the user, and hands
+/// the open file back over the bus.
+namespace writer
+
+const UDISKS: str = "org.freedesktop.UDisks2"
+const UDISKS_ROOT: str = "/org/freedesktop/UDisks2"
+const BLOCK: str = "org.freedesktop.UDisks2.Block"
+const PARTITION: str = "org.freedesktop.UDisks2.Partition"
+const FILESYSTEM: str = "org.freedesktop.UDisks2.Filesystem"
+
+@derive(Eq, Show, std.Json)
+pub struct Drive {
+    /// The UDisks path of the whole drive.
+    block: str
+    device: str
+    label: str
+    size: u64
+}
+
+pub fn Drive.title(d: Drive) -> str { "${d.label} (${human_size(d.size)})" }
+
+/// Something that UDisks knows about, with the properties of each of its interfaces.
+pub struct Object {
+    path: str
+    interfaces: Vec<(str, Vec<(str, Value)>)>
+}
+
+fn Object.has(o: Object, interface: str) -> bool { o.interfaces.any { i => i.0 == interface } }
+
+/// A property, or an empty text if there is none, which reads as 0, false and "".
+fn Object.get(o: Object, interface: str, property: str) -> Value {
+    for (name, properties) in o.interfaces {
+        if name == interface { for (key, value) in properties { if key == property { return value.inner() } } }
+    }
+    .Text("")
+}
+
+/// The answer to `GetManagedObjects`.
+pub fn objects_in(answer: Value) -> Vec<Object> {
+    answer.entries().map { o => Object { path: o.0.clone(), interfaces: o.1.entries().map({ i => (i.0.clone(), i.1.entries()) }) } }
+}
+
+fn all_objects() -> Method {
+    Method {
+        destination: UDISKS
+        path: UDISKS_ROOT
+        interface: "org.freedesktop.DBus.ObjectManager"
+        member: "GetManagedObjects"
+        timeout_ms: .Some(10_000)
+    }
+}
+
+fn managed_objects(mut bus: Bus) -> Vec<Object> needs { Host } fails { CallError } {
+    let answer = bus.call(all_objects(), .None)?
+    if answer.is_empty() { [] } else { objects_in(answer[0]) }
+}
+
+/// Whether loop devices should be offered. Only for testing without a USB drive.
+fn with_loop() -> bool needs { std.sys.Env } {
+    if std.sys.Env.var("OMW_INCLUDE_LOOP") is .Some(v) { v != "0" } else { false }
+}
+
+/// The drives that can be written to right now.
+pub fn list_drives(mut bus: Bus) -> Vec<Drive> needs { Host } fails { Failure } {
+    let objects = try { managed_objects(mut bus)? } catch {
+        e => fail Failure { message: "asking UDisks2 for drives (is udisks2 running?): ${e.message()}" }
+    }
+    drives_in(objects, with_loop())
+}
+
+/// Removable whole drives that are safe to offer as targets.
+pub fn drives_in(objects: Vec<Object>, with_loop: bool) -> Vec<Drive> {
+    let drives: Vec<Drive> = []
+    for o in objects {
+        let size = o.get(BLOCK, "Size").number()
+        if size == 0 || o.has(PARTITION) || o.get(BLOCK, "HintIgnore").is_true() { continue }
+        let device = o.get(BLOCK, "PreferredDevice").file_name()
+        if o.has("org.freedesktop.UDisks2.Loop") {
+            if !with_loop || holds_system(objects, o.path) { continue }
+            let file = last_part(o.get("org.freedesktop.UDisks2.Loop", "BackingFile").file_name())
+            drives.push(Drive { block: o.path.clone(), device, label: "Loop: $file", size })
+            continue
+        }
+        let home = o.get(BLOCK, "Drive").text()
+        let .Some(at) = objects.find_index({ x => x.path == home }) else { continue }
+        let drive = objects[at]
+        let of = "org.freedesktop.UDisks2.Drive"
+        if !drive.has(of) || drive.get(of, "Optical").is_true() { continue }
+        let usb = drive.get(of, "ConnectionBus").text() == "usb"
+        let removable = drive.get(of, "Removable").is_true() || drive.get(of, "MediaRemovable").is_true()
+        let internal = o.get(BLOCK, "HintSystem") != Value.Bool(false)
+        if !usb && (internal || !removable) || holds_system(objects, o.path) { continue }
+        let label = "${drive.get(of, "Vendor").text().trim()} ${drive.get(of, "Model").text().trim()}".trim()
+        drives.push(Drive { block: o.path.clone(), device, label: if label.is_empty() { "USB drive" } else { label }, size })
+    }
+    drives.sort_by { (a: Drive, b: Drive) -> Ordering => a.device.cmp(b.device) }
+    drives
+}
+
+/// Whether an object is the drive `block` itself or a partition on it.
+fn Object.on(o: Object, block: str) -> bool {
+    o.path == block || o.has(PARTITION) && o.get(PARTITION, "Table").text() == block
+}
+
+fn Object.mount_points(o: Object) -> Vec<str> { o.get(FILESYSTEM, "MountPoints").items().map { m => m.file_name() } }
+
+/// Never offer the disk that the running system lives on, whatever UDisks says.
+fn holds_system(objects: Vec<Object>, block: str) -> bool {
+    objects.any { o =>
+        o.on(block) && (o.has("org.freedesktop.UDisks2.Swapspace")
+            || o.mount_points().any({ m => m == "/" || m == "/boot" || m == "/home" || m == "/boot/efi" }))
+    }
+}
+
+/// Lets polkit ask the user, with other options after it.
+fn asking(more: Vec<(str, str, Value)>) -> Value {
+    let all: Vec<(str, str, Value)> = [("auth.no_user_interaction", "b", Value.Bool(false))]
+    all.append_cloned(more)
+    options(all)
+}
+
+/// The answer to `doing`, in words for the user.
+fn refusal(doing: str, e: CallError) -> Failure {
+    let said = e.message()
+    if e is .Refused { name, .. } {
+        if name.contains("NotAuthorized") || said.contains("ot authorized") || said.contains("Dismissed") {
+            said = "Authorization was refused or cancelled."
+        }
+    }
+    Failure { message: if doing.is_empty() { said } else { "$doing: $said" } }
+}
+
+/// Calls a method of UDisks that may ask for a password.
+fn ask(mut bus: Bus, doing: str, path: str, interface: str, member: str, sig: str, body: Vec<Value>, stop: Option<i32>) -> Vec<Value> needs { Host } fails { Failure, Cancelled } {
+    try {
+        bus.call(Method { destination: UDISKS, path: path.clone(), interface: interface.clone(), member: member.clone(), sig: sig.clone(), body: body.clone() }, stop)?
+    } catch {
+        CallError.Stopped => fail Cancelled {}
+        e => fail refusal(doing, e)
+    }
+}
+
+/// Unmounts everything on the drive so that it can be opened by nobody else.
+pub fn unmount_all(mut bus: Bus, block: str, stop: Option<i32>) needs { Host } fails { Failure, Cancelled } {
+    let objects = try { managed_objects(mut bus)? } catch { e => fail refusal("asking UDisks2 for drives", e) }
+    for o in objects {
+        if o.on(block) && !o.mount_points().is_empty() {
+            let _ = ask(mut bus, "unmounting ${o.get(BLOCK, "PreferredDevice").file_name()}", o.path, FILESYSTEM, "Unmount", "a{sv}", [asking([])], stop)?
+        }
+    }
+}
+
+/// Fails unless `drive` is still the drive that the user chose. Device names are used again, so
+/// another drive may have taken its place.
+pub fn check_same(mut bus: Bus, drive: Drive) needs { Host } fails { Failure } {
+    if !list_drives(mut bus)?.any({ d => d == drive }) {
+        fail Failure { message: "${drive.title()} isn't there any more. Nothing was written." }
+    }
+}
+
+/// Opens the whole drive for reading and writing. Polkit may ask for a password.
+pub fn open_device(mut bus: Bus, block: str, stop: Option<i32>) -> std.os.Fd needs { Host } fails { Failure, Cancelled } {
+    let flags = ("flags", "i", Value.Number((std.os.O_EXCL | std.os.O_CLOEXEC).to_u64()))
+    let answer = ask(mut bus, "", block, BLOCK, "OpenDevice", "sa{sv}", [Value.Text("rw"), asking([flags])], stop)?
+    if !answer.is_empty() { if bus.take_file(answer[0]) is .Some(fd) { return move fd } }
+    fail Failure { message: "UDisks2 didn't hand over the drive" }
+}
+
+/// Asks UDisks to look at the drive again, so that file managers show the new partitions instead
+/// of what was on the drive before.
+pub fn rescan(mut bus: Bus, block: str) needs { Host } fails { Failure, Cancelled } {
+    let _ = ask(mut bus, "", block, BLOCK, "Rescan", "a{sv}", [asking([])], .None)?
+}
+
+/// Wipes the drive and gives it one exFAT (or FAT32) partition over its whole length.
+pub fn restore(mut bus: Bus, block: str, label: str) needs { Host } fails { Failure, Cancelled } {
+    let (fs, kind) = if has_cmd("mkfs.exfat") { ("exfat", "0x07") }
+        else if has_cmd("mkfs.fat") { ("vfat", "0x0c") }
+        else { fail Failure { message: "Neither mkfs.exfat nor mkfs.fat is installed." } }
+    unmount_all(mut bus, block, .None)?
+    let _ = ask(mut bus, "writing a new partition table", block, BLOCK, "Format", "sa{sv}", [Value.Text("dos"), asking([])], .None)?
+    let _ = ask(mut bus, "creating the partition", block, "org.freedesktop.UDisks2.PartitionTable", "CreatePartitionAndFormat", "ttssa{sv}sa{sv}", [
+        Value.Number(1024 * 1024),
+        Value.Number(0),
+        Value.Text(kind),
+        Value.Text(""),
+        asking([]),
+        Value.Text(fs),
+        asking([("label", "s", Value.Text(label.clone()))]),
+    ], .None)?
+}
+
+// ---------------------------------------------------------------------------
+// Noticing changes
+// ---------------------------------------------------------------------------
+
+/// Several signals come for one drive; this is how long to wait for the rest.
+const SETTLE_NS: u64 = 400_000_000
+
+/// Keeps the list of drives up to date without ever waiting for UDisks.
+pub linear struct DriveWatch {
+    bus: Bus
+    /// The call whose answer is the next list.
+    asked: u32
+    /// When to ask again, if something changed.
+    due: Option<u64>
+}
+
+pub fn DriveWatch.start() -> DriveWatch needs { Host } fails { Failure } {
+    let bus = system_bus()?
+    let started = try {
+        bus.watch("type='signal',sender='$UDISKS',interface='org.freedesktop.DBus.ObjectManager'")?
+        // A card reader is always there, and only its size changes when a card is put in.
+        bus.watch("type='signal',sender='$UDISKS',interface='org.freedesktop.DBus.Properties',path_namespace='$UDISKS_ROOT/block_devices'")?
+        bus.start(all_objects())?
+    } catch {
+        e => {
+            bus.close()
+            fail refusal("watching for drives", e)
+        }
+    }
+    DriveWatch { bus: move bus, asked: started, due: .None }
+}
+
+/// Reads what came in and asks for a new list if it is time. Returns the list if there is one.
+pub fn DriveWatch.turn(mut w: DriveWatch) -> Option<Vec<Drive>> needs { Host } fails { CallError } {
+    let list: Option<Vec<Drive>> = .None
+    while w.bus.next()? is .Some(m) {
+        if m.kind is .Signal {
+            if w.due is .None { w.due = .Some(std.sys.Clock.now() + SETTLE_NS) }
+        } else if m.reply_to == w.asked {
+            if m.kind is .Error { std.sys.Stdio.eprintln("asking UDisks2 for drives (is udisks2 running?): ${m.error}") }
+            list = .Some(if m.kind is .Reply && !m.body.is_empty() { drives_in(objects_in(m.body[0]), with_loop()) } else { [] })
+        }
+    }
+    if w.due is .Some(at) {
+        if std.sys.Clock.now() >= at {
+            w.due = .None
+            w.asked = w.bus.start(all_objects())?
+        }
+    }
+    list
+}
+
+pub fn DriveWatch.close(move w: DriveWatch) needs { std.sys.Fs } {
+    let DriveWatch { bus, .. } = move w
+    bus.close()
+}

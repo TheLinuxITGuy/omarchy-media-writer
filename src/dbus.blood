@@ -1,0 +1,572 @@
+/// Messages on D-Bus, as much of it as this program needs: calling methods and waiting for signals.
+/// The bus is a Unix socket; https://dbus.freedesktop.org/doc/dbus-specification.html describes
+/// what goes over it.
+namespace writer
+
+/// A value in a message. Numbers of every width are `Number`; negative ones wrap around.
+@derive(Eq, Show)
+pub enum Value {
+    Number(u64)
+    Bool(bool)
+    /// Text, an object path or a signature.
+    Text(str)
+    /// `ay`, which is how paths of files travel.
+    Bytes(Vec<u8>)
+    List(Vec<Value>)
+    /// A struct or an entry of a dictionary.
+    Group(Vec<Value>)
+    Variant { sig: str, value: Value }
+}
+
+@derive(Copy, Eq, Show)
+enum Kind { Call, Reply, Error, Signal }
+
+@derive(Eq, Show)
+pub struct Message {
+    kind: Kind
+    serial: u32
+    reply_to: u32 = 0
+    path: str = ""
+    interface: str = ""
+    member: str = ""
+    error: str = ""
+    destination: str = ""
+    sig: str = ""
+    body: Vec<Value> = []
+}
+
+/// No message is larger, by the specification.
+const MOST_BYTES: u64 = 128 * 1024 * 1024
+/// How deep values may be nested.
+const MOST_DEPTH: u64 = 32
+const HEADER_FIELDS: str = "a(yv)"
+
+fn malformed() -> std.Malformed { std.Malformed { at: 0 } }
+
+// ---------------------------------------------------------------------------
+// Values as bytes
+// ---------------------------------------------------------------------------
+
+/// Where the type that starts at `at` ends.
+fn type_end(sig: [u8], at: u64, depth: u64) -> u64 fails { std.Malformed } {
+    if at >= sig.len || depth > MOST_DEPTH { fail malformed() }
+    let c = sig[at]
+    if c == 'a' { return type_end(sig, at + 1, depth + 1)? }
+    if c == '(' || c == '{' {
+        let close = if c == '(' { ')' } else { '}' }
+        let i = at + 1
+        while i < sig.len && sig[i] != close { i = type_end(sig, i, depth + 1)? }
+        if i >= sig.len { fail malformed() }
+        return i + 1
+    }
+    let _ = alignment(c)?
+    at + 1
+}
+
+/// What the position of a value of this type is a multiple of.
+fn alignment(c: u8) -> u64 fails { std.Malformed } {
+    if c == 'y' || c == 'g' || c == 'v' { 1 }
+    else if c == 'n' || c == 'q' { 2 }
+    else if c == 'b' || c == 'i' || c == 'u' || c == 'h' || c == 's' || c == 'o' || c == 'a' { 4 }
+    else if c == 'x' || c == 't' || c == 'd' || c == '(' || c == '{' { 8 }
+    else { fail malformed() }
+}
+
+fn pad(mut out: std.bytes.Bytes, to: u64) { while out.len() % to != 0 { out.push_byte(0) } }
+
+fn put_text(mut out: std.bytes.Bytes, s: str) {
+    out.push_u32_le(s.len.to_u32())
+    out.push_str(s)
+    out.push_byte(0)
+}
+
+fn put_signature(mut out: std.bytes.Bytes, sig: str) {
+    out.push_byte(sig.len.to_u8())
+    out.push_str(sig)
+    out.push_byte(0)
+}
+
+/// Appends `v`, which must fit the one type `sig` is. Fails if it doesn't, a mistake in this program.
+fn put(mut out: std.bytes.Bytes, sig: [u8], v: Value) fails { std.Malformed } {
+    let end = type_end(sig, 0, 0)?
+    let c = sig[0]
+    pad(mut out, alignment(c)?)
+    match v {
+        .Number(n) => {
+            if c == 'y' { out.push_byte(n.to_u8()) }
+            else if c == 'n' || c == 'q' { out.push_u16_le(n.to_u16()) }
+            else if c == 'i' || c == 'u' || c == 'h' { out.push_u32_le(n.to_u32()) }
+            else if c == 'x' || c == 't' { out.push_u64_le(n) }
+            else { fail malformed() }
+        }
+        .Bool(b) => if c == 'b' { out.push_u32_le(if b { 1 } else { 0 }) } else { fail malformed() }
+        .Text(s) => {
+            if c == 's' || c == 'o' { put_text(mut out, s) }
+            else if c == 'g' { put_signature(mut out, s) }
+            else { fail malformed() }
+        }
+        .Bytes(b) => {
+            if c != 'a' || sig[1] != 'y' { fail malformed() }
+            out.push_u32_le(b.len().to_u32())
+            out.push_bytes(b)
+        }
+        .List(items) => {
+            if c != 'a' { fail malformed() }
+            let at = out.len()
+            out.push_u32_le(0)
+            // The room before the first item doesn't count, but is there even without items.
+            pad(mut out, alignment(sig[1])?)
+            let start = out.len()
+            for item in items { put(mut out, sig[1..end], item)? }
+            out.put_u32_le(at, (out.len() - start).to_u32())
+        }
+        .Group(items) => {
+            if c != '(' && c != '{' { fail malformed() }
+            put_all(mut out, sig[1..end - 1], items)?
+        }
+        .Variant { sig: inner, value } => {
+            if c != 'v' { fail malformed() }
+            put_signature(mut out, inner)
+            put(mut out, inner, value)?
+        }
+    }
+}
+
+/// Appends one value for each type in `sig`.
+fn put_all(mut out: std.bytes.Bytes, sig: [u8], values: [Value]) fails { std.Malformed } {
+    let i: u64 = 0
+    for v in values {
+        let end = type_end(sig, i, 0)?
+        put(mut out, sig[i..end], v)?
+        i = end
+    }
+    if i != sig.len { fail malformed() }
+}
+
+fn skip_to(mut r: std.bytes.Reader, to: u64) fails { std.Malformed } {
+    while r.pos() % to != 0 { if r.u8() is .None { fail malformed() } }
+}
+
+fn take_text(mut r: std.bytes.Reader, len: u64) -> str fails { std.Malformed } {
+    let .Some(raw) = r.take(len) else { fail malformed() }
+    let s = std.text.from_utf8_slice(raw)?
+    if r.u8() != .Some(0) { fail malformed() }
+    s
+}
+
+/// Reads the value of the one type `sig` is. `r` counts from the start of the message.
+fn take(mut r: std.bytes.Reader, sig: [u8], depth: u64) -> Value fails { std.Malformed } {
+    let end = type_end(sig, 0, depth)?
+    let c = sig[0]
+    skip_to(mut r, alignment(c)?)?
+    if c == 'y' || c == 'g' {
+        let .Some(n) = r.u8() else { fail malformed() }
+        return if c == 'y' { .Number(n.to_u64()) } else { .Text(take_text(mut r, n.to_u64())?) }
+    }
+    if c == 'n' || c == 'q' {
+        let .Some(n) = r.u16_le() else { fail malformed() }
+        return .Number(n.to_u64())
+    }
+    if c == 'x' || c == 't' || c == 'd' {
+        let .Some(n) = r.u64_le() else { fail malformed() }
+        return .Number(n)
+    }
+    if c == '(' || c == '{' { return .Group(take_all(mut r, sig[1..end - 1], depth + 1)?) }
+    if c == 'v' {
+        let .Some(n) = r.u8() else { fail malformed() }
+        let inner = take_text(mut r, n.to_u64())?
+        if type_end(inner, 0, depth + 1)? != inner.len { fail malformed() }
+        let value = take(mut r, inner, depth + 1)?
+        return .Variant { sig: inner, value }
+    }
+    let .Some(n) = r.u32_le() else { fail malformed() }
+    if c == 'b' { return .Bool(n != 0) }
+    if c == 's' || c == 'o' { return .Text(take_text(mut r, n.to_u64())?) }
+    if c != 'a' { return .Number(n.to_u64()) }
+    if sig[1] == 'y' {
+        let .Some(raw) = r.take(n.to_u64()) else { fail malformed() }
+        return .Bytes(raw.to_vec())
+    }
+    skip_to(mut r, alignment(sig[1])?)?
+    let stop = r.pos() + n.to_u64()
+    let items: Vec<Value> = []
+    while r.pos() < stop { items.push(take(mut r, sig[1..end], depth + 1)?) }
+    if r.pos() != stop { fail malformed() }
+    .List(items)
+}
+
+fn take_all(mut r: std.bytes.Reader, sig: [u8], depth: u64) -> Vec<Value> fails { std.Malformed } {
+    let values: Vec<Value> = []
+    let i: u64 = 0
+    while i < sig.len {
+        let end = type_end(sig, i, depth)?
+        values.push(take(mut r, sig[i..end], depth)?)
+        i = end
+    }
+    values
+}
+
+// ---------------------------------------------------------------------------
+// Messages as bytes
+// ---------------------------------------------------------------------------
+
+const ALLOW_QUESTIONS: u8 = 4
+
+pub fn Message.to_bytes(m: Message) -> std.bytes.Bytes fails { std.Malformed } {
+    let body = std.bytes.Bytes.new()
+    put_all(mut body, m.sig, m.body)?
+    let fields: Vec<Value> = []
+    let texts: [(u64, str, str); 5] = [
+        (1, "o", m.path.clone()),
+        (2, "s", m.interface.clone()),
+        (3, "s", m.member.clone()),
+        (4, "s", m.error.clone()),
+        (6, "s", m.destination.clone()),
+    ]
+    for (code, sig, s) in texts {
+        if !s.is_empty() { fields.push(.Group([Value.Number(code), Value.Variant { sig: sig.clone(), value: .Text(s.clone()) }])) }
+    }
+    if m.reply_to != 0 { fields.push(.Group([Value.Number(5), Value.Variant { sig: "u", value: .Number(m.reply_to.to_u64()) }])) }
+    if !m.sig.is_empty() { fields.push(.Group([Value.Number(8), Value.Variant { sig: "g", value: .Text(m.sig.clone()) }])) }
+    let out = std.bytes.Bytes.new()
+    out.push_byte('l')
+    out.push_byte(match m.kind { .Call => 1, .Reply => 2, .Error => 3, .Signal => 4 })
+    out.push_byte(ALLOW_QUESTIONS)
+    out.push_byte(1)
+    out.push_u32_le(body.len().to_u32())
+    out.push_u32_le(m.serial)
+    put(mut out, HEADER_FIELDS, .List(fields))?
+    pad(mut out, 8)
+    out.push_bytes(body.view_of())
+    out
+}
+
+/// How long the message at the start of `data` is, or nothing if there is too little to tell.
+fn message_len(data: [u8]) -> Option<u64> fails { std.Malformed } {
+    if data.len < 16 { return .None }
+    // Every bus is on this computer, and Blood runs on nothing that is big-endian.
+    if data[0] != 'l' || data[3] != 1 { fail malformed() }
+    let r = std.bytes.Reader.new(data[4..16])
+    let body = (r.u32_le() ?? 0).to_u64()
+    let _ = r.u32_le()
+    let fields = (r.u32_le() ?? 0).to_u64()
+    let whole = (16 + fields + 7) / 8 * 8 + body
+    if whole > MOST_BYTES { fail malformed() }
+    .Some(whole)
+}
+
+/// Reads one whole message.
+pub fn Message.from_bytes(data: [u8]) -> Message fails { std.Malformed } {
+    let r = std.bytes.Reader.new(data)
+    let _ = r.u8()
+    let kind = match r.u8() ?? 0 { 1 => Kind.Call, 2 => Kind.Reply, 3 => Kind.Error, 4 => Kind.Signal, _ => fail malformed() }
+    let _ = r.skip(6)
+    let m = Message { kind, serial: r.u32_le() ?? 0 }
+    if take(mut r, HEADER_FIELDS, 0)? is .List(fields) {
+        for field in fields {
+            let .Group(pair) = field else { continue }
+            let code = pair[0].number()
+            let value = pair[1].inner()
+            if code == 1 { m.path = value.text() }
+            else if code == 2 { m.interface = value.text() }
+            else if code == 3 { m.member = value.text() }
+            else if code == 4 { m.error = value.text() }
+            else if code == 5 { m.reply_to = value.number().to_u32() }
+            else if code == 6 { m.destination = value.text() }
+            else if code == 8 { m.sig = value.text() }
+        }
+    }
+    skip_to(mut r, 8)?
+    m.body = take_all(mut r, m.sig, 0)?
+    m
+}
+
+// ---------------------------------------------------------------------------
+// Looking into values
+// ---------------------------------------------------------------------------
+
+/// The value in a variant, and any other value itself.
+pub fn Value.inner(v: Value) -> Value {
+    if v is .Variant { value, .. } { value.inner() } else { v.clone() }
+}
+
+pub fn Value.number(v: Value) -> u64 { if v.inner() is .Number(n) { n } else { 0 } }
+pub fn Value.is_true(v: Value) -> bool { v.inner() == Value.Bool(true) }
+pub fn Value.text(v: Value) -> str { if v.inner() is .Text(s) { s.clone() } else { "" } }
+
+/// A file name that travels as bytes with a zero at the end.
+pub fn Value.file_name(v: Value) -> str {
+    let .Bytes(b) = v.inner() else { return "" }
+    let end = b.find_index({ x => x == 0 }) ?? b.len()
+    std.text.from_utf8_lossy(b[0..end])
+}
+
+/// The items of a list; nothing for any other value.
+pub fn Value.items(v: Value) -> Vec<Value> { if v.inner() is .List(items) { items.clone() } else { [] } }
+
+/// The keys and values of a dictionary.
+pub fn Value.entries(v: Value) -> Vec<(str, Value)> {
+    let out: Vec<(str, Value)> = []
+    for item in v.items() {
+        if item is .Group(pair) { if pair.len() == 2 { out.push((pair[0].text(), pair[1].clone())) } }
+    }
+    out
+}
+
+/// A dictionary of options, which is `a{sv}`.
+pub fn options(of: Vec<(str, str, Value)>) -> Value {
+    .List(of.map { o => Value.Group([Value.Text(o.0.clone()), Value.Variant { sig: o.1.clone(), value: o.2.clone() }]) })
+}
+
+// ---------------------------------------------------------------------------
+// The connection
+// ---------------------------------------------------------------------------
+
+/// A connection to a bus.
+pub linear struct Bus {
+    socket: std.os.Fd
+    buf: std.bytes.Bytes
+    /// Open files that came with the last messages.
+    files: Vec<std.os.Fd>
+    /// Signals that came in while waiting for an answer.
+    signals: Vec<Message>
+    serial: u32
+    /// The name that the bus gave us.
+    name: str
+}
+
+/// A method to call.
+pub struct Method {
+    destination: str
+    path: str
+    interface: str
+    member: str
+    sig: str = ""
+    body: Vec<Value> = []
+    /// How long to wait for the answer. Without a limit someone may be typing a password.
+    timeout_ms: Option<u64> = .None
+}
+
+/// Why there is no answer to a call.
+@derive(Eq, Show)
+pub enum CallError {
+    /// The other side said no.
+    Refused { name: str, message: str }
+    /// The bus itself didn't work.
+    Broken { message: str }
+    /// The user stopped waiting.
+    Stopped
+}
+
+/// The path of the socket in a bus address.
+pub fn socket_of(address: str) -> Option<str> {
+    for part in address.split(";") {
+        let .Some(rest) = after(part, "unix:") else { continue }
+        for pair in rest.split(",") { if after(pair, "path=") is .Some(path) { return .Some(unescaped(path)) } }
+    }
+    .None
+}
+
+/// Bus addresses write unusual characters as `%` and two hex digits.
+fn unescaped(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len {
+        let b = s.byte(i)
+        i += 1
+        if b == '%' && i + 2 <= s.len && s.is_char_boundary(i + 2) {
+            let ok = try { out.push_hex_decoded(s[i..i + 2])? == 1 } catch { std.Malformed { .. } => false }
+            if ok { i += 2 } else { out.push_byte(b) }
+        } else { out.push_byte(b) }
+    }
+    out.into_str_lossy()
+}
+
+/// Connects to the bus of the whole system.
+pub fn system_bus() -> Bus needs { Host } fails { Failure } {
+    let address = std.sys.Env.var_non_empty("DBUS_SYSTEM_BUS_ADDRESS") ?? ""
+    connect("the system bus", socket_of(address) ?? "/run/dbus/system_bus_socket")?
+}
+
+/// Connects to the bus of the user's desktop.
+pub fn session_bus() -> Bus needs { Host } fails { Failure } {
+    let address = std.sys.Env.var_non_empty("DBUS_SESSION_BUS_ADDRESS") ?? ""
+    let usual = join(std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") ?? "/run/user/${std.os.current_euid() ?? 0}", "bus")
+    connect("the session bus", socket_of(address) ?? usual)?
+}
+
+fn connect(what: str, path: str) -> Bus needs { Host } fails { Failure } {
+    let doing = "connecting to $what"
+    let socket = try { std.sys.Unix.connect(path)? } catch { e => fail Failure.io(doing, e) }
+    let bus = Bus { socket: move socket, buf: std.bytes.Bytes.new(), files: Vec.new_linear(), signals: [], serial: 0, name: "" }
+    if (try bus.greet()) is .Err(why) {
+        bus.close()
+        fail Failure { message: "$doing: ${why.message()}" }
+    }
+    bus
+}
+
+pub fn Bus.close(move b: Bus) needs { std.sys.Fs } {
+    let Bus { socket, files, .. } = move b
+    std.sys.Fs.close_quiet(move socket)
+    std.Vec.drain_with(move files) { move f => std.sys.Fs.close_quiet(move f) }
+}
+
+pub fn CallError.message(e: CallError) -> str {
+    match e {
+        .Refused { name, message } => if message.is_empty() { name.clone() } else { message.clone() }
+        .Broken { message } => message.clone()
+        .Stopped => "cancelled"
+    }
+}
+
+fn broken(message: str) -> CallError { .Broken { message: message.clone() } }
+
+fn Bus.send(mut b: Bus, bytes: [u8]) needs { std.sys.Fs } fails { CallError } {
+    try { std.sys.Fs.write_all(b.socket, bytes)? } catch { std.sys.IoError { kind, .. } => fail broken(kind.message()) }
+}
+
+fn deadline_in(ms: Option<u64>) -> Option<u64> needs { std.sys.Clock } {
+    if ms is .Some(ms) { .Some(std.sys.Clock.now() + ms * 1_000_000) } else { .None }
+}
+
+/// Waits for more from the bus until `deadline`, or until `stop` can be read or was closed.
+/// Returns whether something came.
+fn Bus.wait(mut b: Bus, deadline: Option<u64>, stop: Option<i32>) -> bool needs { Host } fails { CallError } {
+    let socket = b.socket.borrow().raw_fd()
+    loop {
+        let left = if deadline is .Some(at) {
+            let now = std.sys.Clock.now()
+            if now >= at { 0i32 } else { (std.num.min((at - now) / 1_000_000, 3_600_000) + 1).to_i32() }
+        } else { -1i32 }
+        let ready = if stop is .Some(fd) { Wire.readable([socket, fd], left) } else { Wire.readable([socket], left) }
+        if ready & 2 != 0 { fail CallError.Stopped }
+        if ready & 1 != 0 { break }
+        if left == 0 { return false }
+    }
+    let n = try { Wire.receive(socket, mut b.buf, mut b.files)? } catch {
+        std.os.Errno { code } if code == std.os.EINTR => return true
+        std.os.Errno { code } => fail broken("the bus can't be read (error $code)")
+    }
+    if n == 0 { fail broken("the bus closed the connection") }
+    true
+}
+
+/// Says who we are and gets a name.
+fn Bus.greet(mut b: Bus) needs { Host } fails { CallError } {
+    let deadline = std.sys.Clock.now() + 10_000_000_000
+    // The bus learns our user from the socket, so there is nothing to say about it.
+    b.send("\0AUTH EXTERNAL\r\n")?
+    for (answer, next) in [("DATA", "DATA\r\n"), ("OK ", "NEGOTIATE_UNIX_FD\r\n"), ("AGREE_UNIX_FD", "BEGIN\r\n")] {
+        let line = b.line(deadline)?
+        if !line.starts_with(answer) { fail broken("the bus answered: $line") }
+        b.send(next)?
+    }
+    let hello = b.call(Method {
+        destination: "org.freedesktop.DBus"
+        path: "/org/freedesktop/DBus"
+        interface: "org.freedesktop.DBus"
+        member: "Hello"
+        timeout_ms: .Some(10_000)
+    }, .None)?
+    if !hello.is_empty() { b.name = hello[0].text() }
+}
+
+fn Bus.line(mut b: Bus, deadline: u64) -> str needs { Host } fails { CallError } {
+    loop {
+        if b.buf.view_of().find_index({ c => c == '\n' }) is .Some(end) {
+            let line = std.text.from_utf8_lossy(b.buf.view_range(0, end)).trim()
+            b.buf.consume(end + 1)
+            return line
+        }
+        if !b.wait(.Some(deadline), .None)? { fail broken("the bus doesn't answer") }
+    }
+}
+
+/// The next message that is already here.
+fn Bus.pop(mut b: Bus) -> Option<Message> fails { CallError } {
+    try {
+        let .Some(len) = message_len(b.buf.view_of())? else { return .None }
+        if b.buf.len() < len { return .None }
+        let m = Message.from_bytes(b.buf.view_range(0, len))?
+        b.buf.consume(len)
+        .Some(m)
+    } catch { std.Malformed { .. } => fail broken("the bus sent something that isn't a message") }
+}
+
+/// Sends a call without waiting for its answer. Returns what the answer will have as `reply_to`.
+pub fn Bus.start(mut b: Bus, m: Method) -> u32 needs { std.sys.Fs } fails { CallError } {
+    // Files that nobody asked for.
+    while b.files.try_remove(0) is .Some(f) { std.sys.Fs.close_quiet(move f) }
+    b.serial += 1
+    let serial = b.serial
+    let bytes = try {
+        (Message {
+            kind: .Call
+            serial
+            path: m.path.clone()
+            interface: m.interface.clone()
+            member: m.member.clone()
+            destination: m.destination.clone()
+            sig: m.sig.clone()
+            body: m.body.clone()
+        }).to_bytes()?
+    } catch { std.Malformed { .. } => fail broken("${m.member} was called with the wrong values") }
+    b.send(bytes.view_of())?
+    serial
+}
+
+/// Calls a method and waits for its answer. The wait ends early once the file `stop` can be read
+/// or was closed.
+pub fn Bus.call(mut b: Bus, m: Method, stop: Option<i32>) -> Vec<Value> needs { Host } fails { CallError } {
+    let serial = b.start(m)?
+    let deadline = deadline_in(m.timeout_ms)
+    loop {
+        while b.pop()? is .Some(got) {
+            if got.kind is .Signal { b.signals.push(got.clone()) }
+            if got.reply_to != serial { continue }
+            if got.kind is .Reply { return got.body.clone() }
+            if got.kind is .Error { fail CallError.Refused { name: got.error.clone(), message: if got.body.is_empty() { "" } else { got.body[0].text() } } }
+        }
+        if !b.wait(deadline, stop)? { fail broken("no answer to ${m.member}") }
+    }
+}
+
+/// Takes the open file that a call's answer refers to.
+pub fn Bus.take_file(mut b: Bus, handle: Value) -> Option<std.os.Fd> {
+    b.files.try_remove(handle.number())
+}
+
+/// Asks the bus for signals; `rule` says which.
+pub fn Bus.watch(mut b: Bus, rule: str) needs { Host } fails { CallError } {
+    let _ = b.call(Method {
+        destination: "org.freedesktop.DBus"
+        path: "/org/freedesktop/DBus"
+        interface: "org.freedesktop.DBus"
+        member: "AddMatch"
+        sig: "s"
+        body: [Value.Text(rule.clone())]
+        timeout_ms: .Some(10_000)
+    }, .None)?
+}
+
+/// Waits for the next signal.
+pub fn Bus.signal(mut b: Bus, stop: Option<i32>) -> Message needs { Host } fails { CallError } {
+    loop {
+        if b.signals.try_remove(0) is .Some(m) { return m }
+        while b.pop()? is .Some(got) { if got.kind is .Signal { b.signals.push(got.clone()) } }
+        if b.signals.is_empty() { let _ = b.wait(.None, stop)? }
+    }
+}
+
+/// The next message of any kind, without waiting for one.
+pub fn Bus.next(mut b: Bus) -> Option<Message> needs { Host } fails { CallError } {
+    if b.signals.try_remove(0) is .Some(m) { return .Some(m) }
+    loop {
+        if b.pop()? is .Some(m) { return .Some(m) }
+        if !b.wait(.Some(0), .None)? { return .None }
+    }
+}
+
+/// The file to watch for more messages.
+pub fn Bus.raw_fd(b: Bus) -> i32 { b.socket.borrow().raw_fd() }

@@ -1,0 +1,31 @@
+namespace writer
+
+test "the version is the one in package.blood" {
+    provide { std.sys.Host } { assert (read("package.blood") ?? "").contains("version: \"$VERSION\"") }
+}
+
+test "sizes" {
+    assert human_size(512) == "512 B"
+    assert human_size(6_427_947_008) == "6.4 GB"
+    assert human_size(26_133_323) == "26.1 MB"
+    assert human_size(268_435_456) == "268 MB"
+    assert human_size(2_000_000_000_000_000) == "2000 TB"
+}
+
+test "durations" {
+    assert human_duration(9) == "9 s"
+    assert human_duration(75) == "1 min 15 s"
+    assert human_duration(3_725) == "1 h 2 min"
+}
+
+test "columns" {
+    assert padded("a·b", 5, true) == "a·b  "
+    assert padded("a·b", 5, false) == "  a·b"
+    assert padded("abcdef", 5, true) == "abcdef"
+}
+
+test "the downloads folder" {
+    assert downloads_in("# x\nXDG_DESKTOP_DIR=\"$$HOME/Desk\"\nXDG_DOWNLOAD_DIR=\"$$HOME/Laden\"\n", "/home/a") == .Some("/home/a/Laden")
+    assert downloads_in("XDG_DOWNLOAD_DIR=\"/data/in\"", "/home/a") == .Some("/data/in")
+    assert downloads_in("", "/home/a") == .None
+}

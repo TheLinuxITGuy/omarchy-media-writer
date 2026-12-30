@@ -1,0 +1,88 @@
+namespace writer
+
+fn name(s: str) -> Value {
+    let b = s.clone().into_bytes().into_vec()
+    b.push(0)
+    .Bytes(b)
+}
+
+fn block(device: str, drive: str, size: u64) -> Object {
+    Object {
+        path: "/block/$device"
+        interfaces: [(BLOCK, [
+            ("PreferredDevice", name("/dev/$device")),
+            ("Size", Value.Number(size)),
+            ("Drive", Value.Text(drive.clone())),
+            ("HintSystem", Value.Bool(false)),
+            ("HintIgnore", Value.Bool(false)),
+        ])]
+    }
+}
+
+fn drive(path: str, bus: str, removable: bool, vendor: str, model: str) -> Object {
+    Object {
+        path: path.clone()
+        interfaces: [("org.freedesktop.UDisks2.Drive", [
+            ("ConnectionBus", Value.Text(bus.clone())),
+            ("Removable", Value.Bool(removable)),
+            ("MediaRemovable", Value.Bool(removable)),
+            ("Optical", Value.Bool(false)),
+            ("Vendor", Value.Text(vendor.clone())),
+            ("Model", Value.Text(model.clone())),
+        ])]
+    }
+}
+
+fn partition(device: str, of: str, mounted: str) -> Object {
+    let o = block(device, "/drive/x", 5)
+    o.interfaces.push((PARTITION, [("Table", Value.Text("/block/$of"))]))
+    o.interfaces.push((FILESYSTEM, [("MountPoints", Value.List(if mounted.is_empty() { [] } else { [name(mounted)] }))]))
+    o
+}
+
+test "a USB drive is offered" {
+    let objects = [block("sdc", "/drive/2", 8_000_000), block("sdb", "/drive/1", 16_000_000_000), drive("/drive/1", "usb", true, "SanDisk ", " Ultra"), drive("/drive/2", "usb", false, "", ""), partition("sdb1", "sdb", "/run/media/a/X")].to_vec()
+    assert drives_in(objects, false) == [
+        Drive { block: "/block/sdb", device: "/dev/sdb", label: "SanDisk Ultra", size: 16_000_000_000 },
+        Drive { block: "/block/sdc", device: "/dev/sdc", label: "USB drive", size: 8_000_000 },
+    ]
+}
+
+test "the disk that the system runs from is never offered" {
+    for at in ["/", "/boot", "/home", "/boot/efi"] {
+        assert drives_in([block("sdb", "/drive/1", 5), drive("/drive/1", "usb", true, "A", "B"), partition("sdb1", "sdb", at)], false).is_empty()
+    }
+    let swap = partition("sdb1", "sdb", "")
+    swap.interfaces.push(("org.freedesktop.UDisks2.Swapspace", []))
+    assert drives_in([block("sdb", "/drive/1", 5), drive("/drive/1", "usb", true, "A", "B"), swap.clone()], false).is_empty()
+}
+
+test "built-in, optical, empty and hidden drives aren't offered" {
+    assert drives_in([block("sda", "/drive/1", 5), drive("/drive/1", "ata", false, "A", "B")], false).is_empty()
+    assert drives_in([block("sdb", "/drive/1", 0), drive("/drive/1", "usb", true, "A", "B")], false).is_empty()
+    assert drives_in([block("sdb", "/drive/gone", 5)], false).is_empty()
+    let hidden = block("sdb", "/drive/1", 5)
+    hidden.interfaces[0].1[4] = ("HintIgnore", Value.Bool(true))
+    assert drives_in([hidden.clone(), drive("/drive/1", "usb", true, "A", "B")], false).is_empty()
+    let optical = drive("/drive/1", "usb", true, "A", "B")
+    optical.interfaces[0].1[3] = ("Optical", Value.Bool(true))
+    assert drives_in([block("sr0", "/drive/1", 5), optical.clone()], false).is_empty()
+    // A card reader that is built in counts as removable, but not if UDisks calls it part of the system.
+    let reader = block("mmcblk0", "/drive/1", 5)
+    assert drives_in([reader.clone(), drive("/drive/1", "sdio", true, "", "")], false).len() == 1
+    reader.interfaces[0].1[3] = ("HintSystem", Value.Bool(true))
+    assert drives_in([reader.clone(), drive("/drive/1", "sdio", true, "", "")], false).is_empty()
+}
+
+test "loop devices only on request" {
+    let o = block("loop0", "/", 5_000_000)
+    o.interfaces.push(("org.freedesktop.UDisks2.Loop", [("BackingFile", name("/tmp/test.img"))]))
+    assert drives_in([o.clone()], false).is_empty()
+    assert drives_in([o.clone()], true)[0].title() == "Loop: test.img (5.0 MB)"
+}
+
+test "a refused password is said in plain words" {
+    let e = CallError.Refused { name: "org.freedesktop.UDisks2.Error.NotAuthorizedDismissed", message: "Not authorized to perform operation" }
+    assert refusal("", e).message == "Authorization was refused or cancelled."
+    assert refusal("unmounting /dev/sdb1", .Refused { name: "x.Busy", message: "target is busy" }).message == "unmounting /dev/sdb1: target is busy"
+}

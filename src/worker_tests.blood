@@ -1,0 +1,21 @@
+namespace writer
+
+test "checksum files" {
+    let sum = "9421056d1963885737e2748ccd8e4c64776a04c335588c8dd70c97b621d4a594"
+    assert parse_checksum("$sum  omarchy-4.6.1-x86.iso\n") == .Some(sum.clone())
+    assert parse_checksum(std.text.ascii_upper_str(sum)) == .Some(sum.clone())
+    assert parse_checksum("<html>") == .None
+    assert parse_checksum("") == .None
+}
+
+test "what the server answered" {
+    assert read_answer("HTTP/1.1 206 Partial Content\r\nContent-Length: 10\r\nContent-Range: bytes 5-14/15") == Answer { status: 206, length: .Some(10), whole: .Some(15) }
+    assert read_answer("HTTP/2 416\r\ncontent-range: bytes */15") == Answer { status: 416, length: .None, whole: .Some(15) }
+    assert read_answer("what") == Answer { status: 0, length: .None, whole: .None }
+}
+
+test "what curl says" {
+    assert curl_said("curl: (6) Could not resolve host: omarchy.org\n") == "Could not resolve host: omarchy.org"
+    assert curl_said("curl: (60) SSL: no match\nMore details here\n") == "SSL: no match"
+    assert curl_said("") == "curl gave up"
+}

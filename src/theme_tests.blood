@@ -1,0 +1,26 @@
+namespace writer
+
+test "colors of a theme" {
+    let p = make_palette("mode = \"dark\"\naccent = \"#e68e0d\" # orange\nforeground = '#bebebe'\nbackground = \"#121212\"\nlighter_background = \"#1e1e1e\"\nred = \"#D35F5F\"\n", false)
+    assert p.dark
+    assert p.bg == rgb(0x121212)
+    assert p.card == rgb(0x1e1e1e)
+    assert p.text == rgb(0xbebebe)
+    assert p.accent == rgb(0xe68e0d)
+    assert p.on_button == rgb(0x121212)
+    assert p.bad == rgb(0xd35f5f)
+}
+
+test "a theme with little in it" {
+    let p = make_palette("background = \"#fff\"\nblue = \"#1c71d8ff\"", true)
+    assert !p.dark
+    assert p.bg == rgb(0xffffff)
+    assert p.accent == rgb(0x1c71d8)
+    assert p.text == plain_palette(false).text
+}
+
+test "no theme" {
+    assert make_palette("", true) == plain_palette(true)
+    assert make_palette("", false) == plain_palette(false)
+    assert make_palette("accent = \"red; }\"", false) == plain_palette(false)
+}

@@ -1,0 +1,94 @@
+namespace writer
+
+fn call() -> Message {
+    Message {
+        kind: .Call
+        serial: 7
+        path: "/org/freedesktop/UDisks2/block_devices/sdb"
+        interface: "org.freedesktop.UDisks2.Block"
+        member: "OpenDevice"
+        destination: "org.freedesktop.UDisks2"
+        sig: "sa{sv}"
+        body: [Value.Text("rw"), options([("flags", "i", Value.Number(0x80080)), ("auth.no_user_interaction", "b", Value.Bool(false))])]
+    }
+}
+
+/// `v` as bytes and back.
+fn round_trip(sig: str, v: Value) -> Value fails { std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    put(mut out, sig, v)?
+    let r = std.bytes.Reader.new(out.view_of())
+    let back = take(mut r, sig, 0)?
+    if r.remaining() != 0 { fail malformed() }
+    back
+}
+
+test "a message as bytes, by the specification" {
+    let bytes = (Message { kind: .Call, serial: 1, member: "Hi", sig: "u", body: [Value.Number(5)] }).to_bytes()?
+    let want = b"l\x01\x04\x01\x04\x00\x00\x00\x01\x00\x00\x00\x17\x00\x00\x00\x03\x01s\x00\x02\x00\x00\x00Hi\x00\x00\x00\x00\x00\x00\x08\x01g\x00\x01u\x00\x00\x05\x00\x00\x00"
+    assert std.enc.hex_str(bytes.view_of()) == std.enc.hex_str(want)
+}
+
+test "a message comes back as it was" {
+    let bytes = call().to_bytes()?
+    assert message_len(bytes.view_of())? == .Some(bytes.len())
+    assert message_len(bytes.view_range(0, 15))? == .None
+    assert Message.from_bytes(bytes.view_of())? == call()
+}
+
+test "every kind of value comes back" {
+    let cases: Vec<(str, Value)> = [
+        ("y", .Number(200)),
+        ("q", .Number(65_535)),
+        ("i", .Number(0x80080)),
+        ("t", .Number(6_427_947_008)),
+        ("ay", .Bytes([1, 2, 0])),
+        ("as", .List([Value.Text("a"), Value.Text("")])),
+        ("aay", .List([Value.Bytes([47, 0])])),
+        ("a{sv}", .List([])),
+        ("a(sa(us))", .List([Value.Group([Value.Text("Images"), Value.List([Value.Group([Value.Number(0), Value.Text("*.iso")])])])])),
+        ("v", .Variant { sig: "v", value: .Variant { sig: "at", value: .List([Value.Number(1), Value.Number(2)]) } }),
+    ]
+    for (sig, v) in cases { assert round_trip(sig, v)? == v }
+}
+
+test "a value of the wrong type is a mistake, not a message" {
+    assert (try round_trip("s", .Number(1))) is .Err(_)
+    assert (try round_trip("a", .List([]))) is .Err(_)
+    assert (try round_trip("(s", .Group([Value.Text("")]))) is .Err(_)
+    let m = call()
+    m.body = [Value.Text("rw")]
+    m.sig = "ss"
+    assert (try m.to_bytes()) is .Err(_)
+}
+
+/// Whatever another program sends, reading it ends in a message or a failure.
+test "damaged messages are refused" (seed: u64, mut t: std.Tape) {
+    let bytes = call().to_bytes()?
+    for _ in 0..200u64 {
+        let bad = bytes.clone()
+        for _ in 0..1 + t.pick(3) { bad.set(t.pick(bad.len()), t.pick(256).to_u8()) }
+        if t.pick(3) == 0 { bad.truncate(16 + t.pick(bad.len() - 16)) }
+        let len = try { message_len(bad.view_of())? } catch { std.Malformed { .. } => .None }
+        if len is .Some(n) { if n <= bad.len() { let _ = try Message.from_bytes(bad.view_range(0, n)) } }
+    }
+}
+
+test "nesting has a limit" {
+    assert (try type_end("a".repeat(200), 0, 0)) is .Err(_)
+    assert (try type_end("(".repeat(200), 0, 0)) is .Err(_)
+}
+
+test "addresses of buses" {
+    assert socket_of("unix:path=/run/user/1000/bus,guid=12") == .Some("/run/user/1000/bus")
+    assert socket_of("tcp:host=x;unix:guid=1,path=/tmp/a%20b") == .Some("/tmp/a b")
+    assert socket_of("unix:abstract=/tmp/x") == .None
+    assert socket_of("unix:path=/a%zz%") == .Some("/a%zz%")
+}
+
+test "files as addresses" {
+    assert uri_of("/home/a/Größe 1.iso") == "file:///home/a/Gr%c3%b6%c3%9fe%201.iso"
+    assert path_of("file:///home/a/Gr%C3%B6%c3%9fe%201.iso") == .Some("/home/a/Größe 1.iso")
+    assert path_of("file://host/a") == .Some("/a")
+    assert path_of("https://example.org/a") == .None
+}
